@@ -35,9 +35,10 @@ class BridgeError(Exception):
 
 
 class GmailError(BridgeError):
-    def __init__(self, code: str, rejected: bool = False):
+    def __init__(self, code: str, rejected: bool = False, *, unsent: bool = False):
         super().__init__(code)
-        self.rejected = rejected
+        self.rejected = rejected or unsent
+        self.unsent = unsent
 
 
 def digest(data: bytes) -> str:
@@ -133,13 +134,15 @@ class Config:
                                   self.gmail_account.lower()]).encode())
 
 
-def atomic_write(path: Path, data: bytes, *, replace=True):
+def atomic_write(path: Path, data: bytes, *, replace=True, before_publish=None):
     fd, name = tempfile.mkstemp(prefix='.tmp-', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if before_publish is not None:
+            before_publish()
         if replace:
             os.replace(name, path)
         else:
@@ -165,11 +168,14 @@ def lock(path: Path):
 
 
 class State:
+    INVALID_IMPORTED_ID = "status='imported' AND NOT valid_gmail_id(gmail_id)"
+
     def __init__(self, cfg: Config, readonly=False):
         if readonly:
             self.root = cfg.state
             self.db = sqlite3.connect((cfg.state/'state.sqlite3').resolve().as_uri()+'?mode=ro', uri=True)
             self.db.row_factory = sqlite3.Row
+            self.db.create_function('valid_gmail_id', 1, valid_message_id, deterministic=True)
             if self.get('identity') != cfg.identity:
                 self.db.close()
                 raise BridgeError('state_account_mismatch')
@@ -180,6 +186,7 @@ class State:
         self.root = cfg.state
         self.db = sqlite3.connect(cfg.state / 'state.sqlite3')
         self.db.row_factory = sqlite3.Row
+        self.db.create_function('valid_gmail_id', 1, valid_message_id, deterministic=True)
         self.db.execute('PRAGMA synchronous=FULL')
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -277,6 +284,9 @@ class State:
     def counts(self):
         return dict(self.db.execute('SELECT status, count(*) FROM messages GROUP BY status'))
 
+    def invalid_import_id_count(self):
+        return self.db.execute(f'SELECT count(*) FROM messages WHERE {self.INVALID_IMPORTED_ID}').fetchone()[0]
+
     def unresolved_count(self):
         return self.db.execute(
             "SELECT count(*) FROM messages WHERE status!='ignored' "
@@ -330,6 +340,7 @@ class PopSource:
         if secrets[POP_USER_KEY].lower() != cfg.pop_account.lower():
             raise BridgeError('pop_account_mismatch')
         self.max_bytes = cfg.max_message_bytes
+        self._top_rejected = False
         self.p = poplib.POP3_SSL(cfg.pop_host, cfg.pop_port, timeout=cfg.network_timeout,
                                  context=ssl.create_default_context())
         try:
@@ -349,14 +360,12 @@ class PopSource:
         self.p.quit()
 
     def abort_deletions(self):
-        # Close without QUIT: the server must roll back uncommitted DELE marks.
-        self.p.close()
+        self.close()
 
     def close(self):
-        try:
-            self.p.quit()
-        except Exception:
-            self.p.close()
+        # Only commit_deletions may enter UPDATE. EXPIRE 0 can make RETR
+        # an implicit DELE when the client sends QUIT.
+        self.p.close()
 
     def listing(self):
         sizes = {int(line.split()[0]): int(line.split()[1]) for line in self.p.list()[1]}
@@ -378,6 +387,26 @@ class PopSource:
         # Bound the entire response instead, preserving POP dot unstuffing and CRLF.
         self.p._putcmd('RETR %s' % number)
         self.p._getresp()
+        return self._read_message()
+
+    def read_for_cleanup(self, number):
+        """Read the full message and report whether RETR can affect UPDATE."""
+        if not self._top_rejected:
+            # Each body line takes at least one wire byte, so this count
+            # cannot truncate any message that fits the byte budget.
+            self.p._putcmd(f'TOP {number} {self.max_bytes}')
+            try:
+                self.p._getresp()
+            except poplib.error_proto as exc:
+                reply = exc.args[0] if exc.args else None
+                if not isinstance(reply, bytes) or reply.split(b' ', 1)[0] != b'-ERR':
+                    raise
+                self._top_rejected = True
+            else:
+                return self._read_message(), False
+        return self.retrieve(number), True
+
+    def _read_message(self):
         data = bytearray()
         while True:
             line = self.p.file.readline(self.max_bytes-len(data)+4)
@@ -488,6 +517,7 @@ def prepare(raw, identity, uid):
 
 GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 GMAIL_API_ROOT = 'https://gmail.googleapis.com'
+IMPORT_MIN_SECONDS = 30
 
 
 class _NoGoogleRedirect(urllib.request.HTTPRedirectHandler):
@@ -504,12 +534,16 @@ class _GoogleDeadlineExceeded(Exception):
 class _GoogleConnectError(OSError):
     """Connection failed before any Gmail or OAuth request could be sent."""
 
-    def __init__(self, timed_out):
+    def __init__(self, code):
         super().__init__()
-        self.timed_out = timed_out
+        self.code = code
 
 
 class _GoogleHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, import_start_by=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.import_start_by = import_start_by
+
     def connect(self):
         deadline = time.monotonic()+self.timeout
         self.timeout = min(self.timeout, 10)
@@ -522,12 +556,18 @@ class _GoogleHTTPSConnection(http.client.HTTPSConnection):
         except (OSError, _GoogleDeadlineExceeded) as exc:
             with contextlib.suppress(OSError):
                 self.close()
-            raise _GoogleConnectError(isinstance(exc, (TimeoutError, _GoogleDeadlineExceeded))) from None
+            code = 'timeout' if isinstance(exc, (TimeoutError, _GoogleDeadlineExceeded)) else 'connection_failed'
+            raise _GoogleConnectError(code) from None
+        if self.import_start_by is not None and time.monotonic() > self.import_start_by:
+            with contextlib.suppress(OSError):
+                self.close()
+            raise _GoogleConnectError('cycle_time_budget')
 
 
 class _GoogleHTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, req):
-        return self.do_open(_GoogleHTTPSConnection, req, context=self._context)
+        return self.do_open(_GoogleHTTPSConnection, req, context=self._context,
+                            import_start_by=getattr(req, 'import_start_by', None))
 
 
 # Never forward a bearer token or replay an upload to a redirect target.
@@ -581,7 +621,7 @@ class Gmail:
         seconds = deadline-time.monotonic()
         if seconds <= 0:
             code = 'cycle_time_budget' if deadline == self.deadline else 'gmail_timeout'
-            raise GmailError(code, rejected=True)
+            raise GmailError(code, unsent=True)
         return seconds
 
     def _request_json(self, req, deadline, *, oauth=False):
@@ -597,8 +637,8 @@ class Gmail:
         except urllib.error.URLError as exc:
             reason = exc.reason
             if isinstance(reason, _GoogleConnectError):
-                code = 'timeout' if reason.timed_out else 'connection_failed'
-                raise GmailError(f'{prefix}_{code}', rejected=True) from None
+                code = reason.code if reason.code == 'cycle_time_budget' else f'{prefix}_{reason.code}'
+                raise GmailError(code, unsent=True) from None
             code = 'timeout' if isinstance(reason, TimeoutError) else 'connection_failed'
             raise GmailError(f'{prefix}_{code}', rejected=oauth) from None
         except (TimeoutError, _GoogleDeadlineExceeded):
@@ -650,16 +690,22 @@ class Gmail:
         try:
             source = Path(path).open('rb')
         except OSError:
-            raise GmailError('gmail_upload_unreadable', rejected=True) from None
+            raise GmailError('gmail_upload_unreadable', unsent=True) from None
         with source:
             try:
                 length = os.fstat(source.fileno()).st_size
             except OSError:
-                raise GmailError('gmail_upload_unreadable', rejected=True) from None
+                raise GmailError('gmail_upload_unreadable', unsent=True) from None
             data = itertools.chain((prefix,), iter(lambda: source.read(64*1024), b''), (suffix,))
             request_headers.update({'Content-Type': f'multipart/related; boundary={boundary}',
                                     'Content-Length': str(len(prefix)+length+len(suffix))})
             req = urllib.request.Request(url, data, request_headers, method='POST')
+            # Keep a bounded minimum window even when the operator configured
+            # a single HTTP call shorter than the import's cycle reserve.
+            request_reserve = min(IMPORT_MIN_SECONDS, self.cfg.gmail_timeout/2)
+            req.import_start_by = min(self.deadline-IMPORT_MIN_SECONDS, deadline-request_reserve)
+            if time.monotonic() > req.import_start_by:
+                raise GmailError('cycle_time_budget', unsent=True)
             return self._request_json(req, deadline)
 
     def call(self, resource, method, params=None, body=None, upload=None):
@@ -681,7 +727,14 @@ class Gmail:
         if params:
             query = {key: str(val).lower() if isinstance(val, bool) else val for key, val in params.items()}
             url += '?' + urllib.parse.urlencode(query, doseq=True)
-        request_headers = {'Authorization': 'Bearer '+self._token(deadline)}
+        try:
+            token = self._token(deadline)
+        except GmailError as exc:
+            if method == 'import':
+                # The token exchange cannot have sent any Gmail import bytes.
+                raise GmailError(str(exc), unsent=True) from None
+            raise
+        request_headers = {'Authorization': 'Bearer '+token}
         if method == 'import':
             # An import whose reply was lost must be reconciled from SQLite.
             return self._upload(url, request_headers, body, upload, deadline)
@@ -939,8 +992,8 @@ def deliver(cfg, state, gmail, row, label, now):
         path.unlink(missing_ok=True)
         return
     dated = message_date(raw) is not None
-    if hasattr(gmail, 'time_left') and gmail.time_left() < 30:
-        raise GmailError('cycle_time_budget', rejected=True)
+    if hasattr(gmail, 'time_left') and gmail.time_left() < IMPORT_MIN_SECONDS:
+        raise GmailError('cycle_time_budget', unsent=True)
     state.update(uid, status='importing', attempts=row['attempts']+1, error=None, next_try=now+120)
     try:
         gid = gmail.import_mail(path, label, dated)
@@ -948,7 +1001,8 @@ def deliver(cfg, state, gmail, row, label, now):
         if e.rejected:
             permanent = str(e) in ('gmail_http_400', 'gmail_http_413')
             delay = min(3600, 120*2**min(row['attempts'], 5))
-            state.update(uid, status='blocked' if permanent else 'prepared', error=str(e), next_try=now+delay)
+            state.update(uid, status='blocked' if permanent else 'prepared',
+                         attempts=row['attempts']+int(not e.unsent), error=str(e), next_try=now+delay)
         else:
             state.update(uid, error=str(e))
         return
@@ -956,19 +1010,40 @@ def deliver(cfg, state, gmail, row, label, now):
     path.unlink(missing_ok=True)
 
 
+def relink_invalid_import(state, gmail, row, label):
+    if not row['marker'] or not row['fingerprint']:
+        return
+    # The row has evidence of an earlier delivery even if an old database
+    # did not track its attempt count. Search-only, with the exact own marker.
+    search_row = dict(row, attempts=max(1, row['attempts']))
+    gid, own = gmail.find_match(search_row, label, with_kind=True)
+    if own and valid_message_id(gid):
+        state.update(row['uid'], gmail_id=gid)
+
+
 def recover(cfg, state, gmail, now, max_messages=None):
     gmail.verify_account()
     label = gmail.label()
     budget = max_messages or cfg.max_messages
-    waiting = state.db.execute("SELECT * FROM messages WHERE status IN ('importing','prepared') AND next_try<=? ORDER BY next_try, rowid LIMIT ?", (now, budget)).fetchall()
+    waiting = state.db.execute(
+        f"SELECT * FROM messages WHERE (status IN ('importing','prepared') OR ({state.INVALID_IMPORTED_ID})) "
+        "AND next_try<=? ORDER BY next_try, rowid LIMIT ?", (now, budget)).fetchall()
     for row in waiting:
         if hasattr(gmail, 'time_left') and gmail.time_left() < 5:
             break
         # Fairness survives a hard service timeout during a remote call.
         state.update(row['uid'], next_try=now+120)
+        repair = row['status'] == 'imported'
         try:
-            deliver(cfg, state, gmail, row, label, now)
+            if repair:
+                relink_invalid_import(state, gmail, row, label)
+            else:
+                deliver(cfg, state, gmail, row, label, now)
         except Exception as e:
+            if repair:
+                # Preserve the delivery record and its existing incident evidence.
+                # The invalid ID remains visible in health and will be retried.
+                continue
             values = {'error': safe_error(e), 'next_try': now+120}
             if str(e) == 'gmail_search_limit':
                 values['status'] = 'blocked'

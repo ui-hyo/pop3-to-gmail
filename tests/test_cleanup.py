@@ -24,6 +24,7 @@ class CleanupSource(Source):
         self.quit_fail = False
 
     def uid_at(self, n): return list(self.messages)[n-1]
+    def read_for_cleanup(self, n): return self.retrieve(n), False
     def delete(self, n): self.deletions.append(n)
     def close(self): pass
     def abort_deletions(self): self.aborted = True

@@ -6,10 +6,10 @@ import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
-import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import sys
 import time
 import tomllib
@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 
 from .core import (BridgeError, GMAIL_API_ROOT, GOOGLE_TOKEN_URL, _GoogleDeadlineExceeded,
-                   _gmail_wall_timeout, atomic_write, google_http_open, valid_access_token)
+                   _gmail_wall_timeout, atomic_write, google_http_open, lock, valid_access_token)
 
 
 AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
@@ -164,6 +164,23 @@ def verify_account(access_token, expected_account):
         raise BridgeError('gmail_account_mismatch')
 
 
+def credentials_version(path):
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    target = None
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target = stamp(path.stat())
+        except FileNotFoundError:
+            pass
+    return stamp(info), target
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--client-secrets', required=True, type=Path, help='Downloaded Desktop OAuth client JSON')
@@ -177,22 +194,35 @@ def main():
     try:
         client_path = args.client_secrets.expanduser()
         output = args.output.expanduser()
+        output = output.parent.resolve()/output.name
         if client_path.resolve() == output.resolve():
             raise BridgeError('oauth_output_is_client_file')
-        if not args.force and os.path.lexists(output):
-            raise BridgeError('oauth_output_exists')
-        expected_account = configured_account(args.config)
+        output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_path = output.with_name('.'+output.name+'.lock')
+        with lock(lock_path):
+            initial_version = credentials_version(output)
+            if initial_version is not None and not args.force:
+                raise BridgeError('oauth_output_exists')
+            expected_account = configured_account(args.config)
         client_id, client_secret = load_client(client_path)
         code, redirect_uri, verifier = receive_code(client_id, args.port)
         access_token, refresh_token = exchange_code(client_id, client_secret, code, redirect_uri, verifier)
         verify_account(access_token, expected_account)
         credentials = {'type': 'authorized_user', 'client_id': client_id,
                        'client_secret': client_secret, 'refresh_token': refresh_token}
-        output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            atomic_write(output, (json.dumps(credentials, indent=2)+'\n').encode(), replace=args.force)
-        except FileExistsError:
-            raise BridgeError('oauth_output_exists') from None
+        def check_before_publish():
+            if configured_account(args.config) != expected_account:
+                raise BridgeError('oauth_destination_changed')
+            if credentials_version(output) != initial_version:
+                code = 'oauth_output_changed' if args.force else 'oauth_output_exists'
+                raise BridgeError(code)
+
+        with lock(lock_path):
+            try:
+                atomic_write(output, (json.dumps(credentials, indent=2)+'\n').encode(),
+                             replace=args.force, before_publish=check_before_publish)
+            except FileExistsError:
+                raise BridgeError('oauth_output_exists') from None
     except BridgeError as exc:
         print(str(exc), file=sys.stderr)
         return 1

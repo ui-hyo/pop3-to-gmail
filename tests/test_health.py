@@ -71,7 +71,7 @@ class HealthTests(unittest.TestCase):
 
     def test_cleanup_holds_and_pending_results(self):
         self.cfg.source_cleanup_enabled = True
-        self.message(status='imported', cleanup_issue='spam_trash')
+        self.message(status='imported', gmail_id='g1', cleanup_issue='spam_trash')
         self.assertTrue(health(self.cfg)['healthy'])
         self.state.update('private-uid', cleanup_issue='header_boundary_ambiguous')
         self.assertTrue(health(self.cfg)['healthy'])

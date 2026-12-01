@@ -13,7 +13,8 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
 
     Fresh POP UIDL + source body + Gmail body are all verified in one session.
     SPAM/TRASH are ineligible because Gmail can auto-expire those folders.
-    DELE is only staged after every candidate has been inspected. QUIT commits it.
+    TOP verifies candidates without RETR side effects where supported.
+    QUIT commits DELE only when every RETR in the session was also staged.
     A lost QUIT reply stays pending and is reconciled from a fresh complete listing.
     """
     now = time.time() if now is None else now
@@ -25,10 +26,20 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
     try:
         listing = source.listing()
         available = {uid: (n, size) for n, uid, size in listing}
+        retrieved = set()
+
+        def read_source(number):
+            if not apply:
+                return source.retrieve(number)
+            data, used_retr = source.read_for_cleanup(number)
+            if used_retr:
+                retrieved.add(number)
+            return data
+
         result = {'mode': 'apply' if apply else 'preview', 'retention_days': cfg.source_retention_days,
                   'eligible': 0, 'too_recent': 0, 'held_spam_trash': 0, 'mismatch': 0,
                   'absent': 0, 'deleted': 0, 'pending_commit': 0, 'gmail_missing': 0,
-                  'gmail_unavailable': 0, 'deferred': 0, 'checked': 0,
+                  'gmail_unavailable': 0, 'deferred': 0, 'pop_commit_deferred': 0, 'checked': 0,
                   'pending_resolved': 0, 'pending_unresolved': 0, 'held_header_ambiguous': 0}
         def hold(uid, issue, delay=3600):
             if apply:
@@ -82,10 +93,10 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
                 result['held_spam_trash'] += 1
                 hold(uid, 'spam_trash')
                 continue
-            # Check mapping immediately before RETR, never rely on a prior session's number.
+            # Check mapping immediately before reading, never rely on a prior session's number.
             if source.uid_at(n) != uid:
                 raise BridgeError('cleanup_uidl_changed')
-            original = source.retrieve(n)
+            original = read_source(n)
             if header_boundary_ambiguous(original) or header_boundary_ambiguous(remote):
                 # fingerprint() may not cover every header byte (see header_boundary_ambiguous).
                 result['held_header_ambiguous'] += 1
@@ -102,7 +113,7 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
         result['eligible'] = len(candidates)
         if not candidates:
             return result
-        staged_uids = []
+        staged = {}
         staging = apply
         try:
             for number, uid in sorted(candidates, reverse=True):
@@ -121,10 +132,22 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
                     hold(uid, 'spam_trash')
                     continue
                 if apply:
+                    staged[number] = state.row(uid)
                     state.update(uid, cleanup_state='pending', cleanup_issue=None)
-                    staged_uids.append(uid)
                     source.delete(number)
-            if not apply:
+            if not staged:
+                return result
+            if retrieved.difference(staged):
+                # No QUIT was sent. A successful disconnect rolls back DELE
+                # and prevents implicit deletion of held RETR messages.
+                source.abort_deletions()
+                finished = True
+                for previous in staged.values():
+                    state.update(previous['uid'], cleanup_state=previous['cleanup_state'],
+                                 cleanup_issue=previous['cleanup_issue'])
+                result['pop_commit_deferred'] = len(staged)
+                result['deferred'] += len(staged)
+                result['eligible'] = 0
                 return result
             source.commit_deletions()
             finished = True
@@ -135,17 +158,15 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
             finished = True
             with contextlib.suppress(Exception):
                 source.abort_deletions()
-            result['pending_commit'] = len(staged_uids)
+            result['pending_commit'] = len(staged)
             raise BridgeError('cleanup_commit_unconfirmed') from None
-        for uid in staged_uids:
+        for previous in staged.values():
+            uid = previous['uid']
             state.update(uid, cleanup_state='confirmed', source_deleted_at=now, present=0, cleanup_issue=None)
-        result['deleted'] = len(staged_uids)
+        result['deleted'] = len(staged)
         state.set('last_cleanup_ok', now)
         return result
     finally:
         if not finished:
-            if staging:
-                with contextlib.suppress(Exception):
-                    source.abort_deletions()
-            else:
-                source.close()
+            with contextlib.suppress(Exception):
+                source.abort_deletions()

@@ -33,6 +33,9 @@ a duplicate or a missing message. The tool is built around that problem:
 - After a timeout, a 5xx or a lost response, it does not resend. It first looks for the message in
   Gmail by `Message-ID`, the trace header and a body/header fingerprint.
 - An explicit rejection (400, 401, 403, 404, 413, 429) is retried with backoff or marked `blocked`.
+- A failure proven to have sent zero import bytes leaves the message `prepared` and preserves its
+  prior attempt count. `health` counts legacy imported rows with missing or invalid Gmail IDs.
+  Recovery searches for the copy with the row's own trace marker and matching fingerprint.
 - Source and destination accounts are pinned in the state database. A different account pair is
   refused.
 - A changed or reappearing POP UIDL is flagged for review, not silently dropped.
@@ -69,7 +72,9 @@ a duplicate or a missing message. The tool is built around that problem:
    `~/.config/email2gmail/gmail-oauth.json`. It checks `gmail_account` when it is configured.
    Use `--config PATH` for a custom bridge config. Use `--output PATH` with the same path in
    `gmail_credentials_file` for a custom credentials location. Replacing an existing credentials
-   file requires `--force`. On a remote host, run with `--port PORT` and forward that loopback
+   file requires `--force`. If the configured destination or existing file changes during
+   login, publishing stops and keeps the current file. On a remote host, run with
+   `--port PORT` and forward that loopback
    port through SSH to the browser's machine. [Google Desktop OAuth setup](https://developers.google.com/identity/protocols/oauth2/native-app)
 3. Create the config directory, copy the example, fill it in and restrict it:
 
@@ -217,6 +222,13 @@ the message is gone. If that listing still has the same UIDL with the same size,
 committed; the attempt is recorded and the message goes through verification again. A changed size
 may mean a reused UIDL, so the delete stays unconfirmed and keeps alerting. An interrupted run
 closes the connection without `QUIT`, so the server rolls back the staged deletions.
+
+Normal collection, probes and cleanup previews close the POP connection without `QUIT`.
+POP servers with `EXPIRE 0` may delete messages read with `RETR` when the client sends `QUIT`.
+Cleanup uses `TOP` first for body verification. When a server rejects `TOP` and a message read
+with `RETR` must be held, cleanup drops that session without committing any of its deletions.
+`pop_commit_deferred` counts the deferred deletions.
+[POP3 EXPIRE](https://www.rfc-editor.org/rfc/rfc2449.html#section-6.7)
 
 ## Limitations
 

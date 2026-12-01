@@ -22,6 +22,7 @@ def status(cfg):
             row['ref'] = digest(row.pop('uid').encode())[:16]
         last = state.get('last_scan_ok')
         return {'gmail_account': cfg.gmail_account, 'counts': state.counts(),
+                'invalid_gmail_ids': state.invalid_import_id_count(),
                 'source_count': state.get('source_count'), 'last_scan_ok': last,
                 'scan_age_seconds': round(time.time()-last) if last else None,
                 'last_error': state.get('last_error'), 'message_errors': errors,
@@ -63,6 +64,9 @@ def health(cfg):
         for name in ('blocked', 'importing'):
             if counts.get(name):
                 queue_issues.append(f'{name}={counts[name]}')
+        invalid_ids = state.invalid_import_id_count()
+        if invalid_ids:
+            queue_issues.append(f'invalid_gmail_ids={invalid_ids}')
         errors = state.unresolved_count()
         if errors:
             queue_issues.append(f'message_errors={errors}')
@@ -273,7 +277,8 @@ def once(cfg, max_messages=None, force_notice=False):
                 state.set('telegram_error', safe_error(exc))
             print(json.dumps(status(cfg), ensure_ascii=False))
             unresolved = state.unresolved_count()
-            return 1 if state.get('last_error') or unresolved or state.get('telegram_error') or state.get('cleanup_error') else 0
+            return 1 if (state.get('last_error') or unresolved or state.invalid_import_id_count()
+                         or state.get('telegram_error') or state.get('cleanup_error')) else 0
     finally:
         if state:
             state.close()

@@ -36,7 +36,7 @@ English: [README.md](README.md)
    python3 -m email2gmail.oauth_login --client-secrets /path/to/desktop-client.json
    ```
 
-   새 토큰으로 Gmail 프로필을 확인한 뒤 `~/.config/email2gmail/gmail-oauth.json`에 저장합니다. 설정에 `gmail_account`가 있으면 계정이 일치해야 합니다. 별도 설정 파일은 `--config PATH`로 지정하고, 인증 파일 경로를 바꾸려면 `--output PATH`와 `gmail_credentials_file`에 같은 경로를 지정합니다. 기존 인증 파일을 교체하려면 `--force`가 필요합니다. 원격 호스트에서 실행한다면 `--port PORT`를 지정하고 SSH로 해당 루프백 포트를 브라우저가 있는 머신에 전달합니다. [Google Desktop OAuth 설정](https://developers.google.com/identity/protocols/oauth2/native-app)
+   새 토큰으로 Gmail 프로필을 확인한 뒤 `~/.config/email2gmail/gmail-oauth.json`에 저장합니다. 설정에 `gmail_account`가 있으면 계정이 일치해야 합니다. 별도 설정 파일은 `--config PATH`로 지정하고, 인증 파일 경로를 바꾸려면 `--output PATH`와 `gmail_credentials_file`에 같은 경로를 지정합니다. 기존 인증 파일을 교체하려면 `--force`가 필요합니다. 로그인 중 목적 계정 또는 인증 파일이 바뀌면 게시를 중단하고 그 파일을 보존합니다. 원격 호스트에서 실행한다면 `--port PORT`를 지정하고 SSH로 해당 루프백 포트를 브라우저가 있는 머신에 전달합니다. [Google Desktop OAuth 설정](https://developers.google.com/identity/protocols/oauth2/native-app)
 3. `config.example.toml`을 `~/.config/email2gmail/config.toml`에 복사해 계정, POP3 호스트, Telegram 채팅 ID, Gmail OAuth 파일 경로를 설정합니다. 실제 설정은 저장소 밖에 두고 파일 권한을 600으로 제한합니다.
 4. 설정의 `credentials_file`(기본 `~/.config/email2gmail/secrets.env`)에 아래 세 값을 둡니다. 파일 권한은 600으로 제한합니다.
 
@@ -121,6 +121,8 @@ SQLite 상태는 `state_dir`(기본 `~/.local/state/email2gmail/runtime`)의 `st
 
 Gmail import에는 문서화된 idempotency key가 없습니다. 응답 유실·timeout·5xx에서는 자동 재전송을 보류하고 Message-ID 검색, 추적 헤더와 본문/헤더 fingerprint로 확인합니다. 검색 결과가 없어도 실패로 단정하지 않습니다. 오래 남은 `importing`은 관리자 확인이 필요하며 프로그램은 다른 메일을 계속 처리합니다. DB를 지우거나 상태를 수동 초기화하면 중복 위험이 생깁니다.
 
+Gmail import 요청을 보내기 전 실패로 확인된 경우 `prepared`와 이전 시도 횟수를 복원합니다. `health`의 `invalid_gmail_ids`는 이전에 `imported`로 기록됐지만 Gmail ID가 없거나 잘못된 건수를 나타냅니다. 수집이 이 건들을 검색해 자체 추적 헤더와 fingerprint가 일치한 사본의 ID를 연결합니다.
+
 POP UIDL의 지속성을 전제로 하되 크기가 달라지거나 삭제 후 재등장하면 source_issue 경보를 남깁니다. 아직 내려받지 않은 항목은 보류하지만, 이미 검증해 spool에 보존한 prepared/importing 사본은 전송·재확인을 계속합니다. 점검 사이에 같은 UIDL과 같은 크기의 내용이 교체되면 탐지하지 못할 수 있습니다. POP가 노출하지 않는 보낸편지함·다른 폴더 및 서버에서 이미 삭제된 과거 메일은 가져올 수 없습니다. Gmail에서 읽음/삭제 상태를 바꿔도 원본 서버에 역동기화하지 않습니다. 원본 주소를 발신자로 한 답장 설정(SMTP/send-as)은 이 수신 프로그램의 범위에 포함되지 않습니다.
 
 ## Gmail 확인 후 원본 서버 정리 (기본 비활성)
@@ -137,7 +139,9 @@ python3 -m email2gmail.cli cleanup
 
 삭제 intent를 DB에 먼저 기록하고 POP `DELE`를 예약한 뒤 `QUIT`의 성공 응답으로 확정합니다. 중간 실패/중단은 QUIT 없이 연결을 닫습니다. QUIT 응답을 잃으면 성공을 단정하지 않고 다음 새 목록에서 원본 부재를 확인합니다. 같은 UIDL이 같은 크기로 여전히 있으면 삭제가 확정되지 않은 것이므로 그 시도를 기록하고 같은 검증 절차를 다시 거칩니다. 크기가 다르면 UIDL 재사용일 수 있어 삭제 결과 미확정 경보를 유지합니다. Telegram 요약에 서버 정리 누적 건수와 자동 삭제 설정이 표시됩니다.
 
-Gmail 사본이 영구삭제되어 404가 나면 해당 원본만 보존하고 다른 메일 정리는 계속합니다. 이 경우 하루 뒤 재확인하며 Telegram에 사본 없음 건수를 표시합니다. 일시 Gmail 오류·스팸/휴지통 보류는 1시간 뒤, 내용 불일치는 하루 뒤 재확인합니다. 헤더 경계가 불명확하면 헤더 일부가 fingerprint 비교에서 빠질 수 있으므로 `header_boundary_ambiguous`로 원본을 보존하고 하루 뒤 재확인합니다. 이 보류는 스팸/휴지통 보류처럼 오류로 보지 않으며 Telegram 요약에 건수를 표시합니다. 보류 메일도 한 번의 최대 점검 건수에 포함하고 스팸·휴지통은 본문을 받기 전에 라벨로 걸러냅니다. 초기 범위 밖 `skipped`와 원래 Gmail에 있던 `existing` 메일은 자동 정리 대상에 포함하지 않습니다.
+일반 수집, 점검과 정리 미리보기는 POP 연결을 QUIT 없이 닫습니다. `EXPIRE 0` 서버에서는 `RETR`한 메일이 `QUIT` 때 삭제될 수 있습니다. 실제 정리는 본문 확인에 `TOP`을 우선 사용합니다. `TOP`을 거절해 `RETR`로 읽은 메일 중 삭제 보류 건이 있으면 그 세션의 삭제 예약을 확정하지 않으며, 연기 건수는 `pop_commit_deferred`에 표시합니다. [POP3 EXPIRE](https://www.rfc-editor.org/rfc/rfc2449.html#section-6.7)
+
+Gmail 사본이 영구삭제되어 404가 나면 해당 원본을 보존합니다. 다른 메일은 POP 세션의 확정 조건을 충족할 때 정리합니다. 이 경우 하루 뒤 재확인하며 Telegram에 사본 없음 건수를 표시합니다. 일시 Gmail 오류·스팸/휴지통 보류는 1시간 뒤, 내용 불일치는 하루 뒤 재확인합니다. 헤더 경계가 불명확하면 헤더 일부가 fingerprint 비교에서 빠질 수 있으므로 `header_boundary_ambiguous`로 원본을 보존하고 하루 뒤 재확인합니다. 이 보류는 스팸/휴지통 보류처럼 오류로 보지 않으며 Telegram 요약에 건수를 표시합니다. 보류 메일도 한 번의 최대 점검 건수에 포함하고 스팸·휴지통은 본문을 받기 전에 라벨로 걸러냅니다. 초기 범위 밖 `skipped`와 원래 Gmail에 있던 `existing` 메일은 자동 정리 대상에 포함하지 않습니다.
 
 형식이 비정상인 Message-ID는 첫 전송 전에 Gmail 전체 라벨을 스캔하지 않습니다. 응답 유실 재확인 시에는 최대 25건의 메타데이터에서 추적 헤더를 먼저 확인하며, 범위가 너무 넓으면 `gmail_search_limit`로 보류하고 원본 spool을 유지합니다. Gmail 호출은 실행 객체별 총 4분 예산 안에서 수행하며, 개별 요청 timeout도 남은 예산으로 제한됩니다. 예산이 모자라 확인을 끝내지 못한 메일은 보류하지 않고 `prepared`/`importing` 상태 그대로 다음 실행에서 다시 확인합니다. `gmail_search_limit` 보류 항목은 `status`의 비식별 `ref`를 기준으로 원인과 Gmail 실제 수신 여부를 확인해야 하며, DB 초기화나 무조건 재전송으로 우회하지 않고 `requeue`(운영 명령 참고)로 다시 처리합니다.
 

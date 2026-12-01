@@ -175,3 +175,37 @@ class LoginTests(unittest.TestCase):
                 self.assertEqual(oauth_login.main(), 1)
             self.assertEqual(err.getvalue().strip(), 'gmail_account_mismatch')
             self.assertFalse(output.exists())
+
+    def test_force_preserves_credentials_replaced_during_login(self):
+        self._force_conflict(config_changed=False)
+
+    def test_force_rechecks_destination_account_before_publishing(self):
+        self._force_conflict(config_changed=True)
+
+    def _force_conflict(self, *, config_changed):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)/'creds.json'
+            output.write_text('prior credentials')
+            config = Path(root)/'config.toml'
+            config.write_text('gmail_account = "target@example.invalid"')
+
+            def open_request(req, timeout):
+                if req.get_method() == 'POST':
+                    return BytesIO(b'{"access_token":"fake-access","refresh_token":"fake-refresh"}')
+                if config_changed:
+                    config.write_text('gmail_account = "new-target@example.invalid"')
+                else:
+                    replacement = output.with_suffix('.other')
+                    replacement.write_text('concurrently published credentials')
+                    replacement.replace(output)
+                return BytesIO(b'{"emailAddress":"target@example.invalid"}')
+
+            with patch('sys.argv', ['login', '--client-secrets', str(Path(root)/'client.json'),
+                                    '--output', str(output), '--config', str(config), '--force']), \
+                 patch.object(oauth_login, 'load_client', return_value=('client', 'placeholder')), \
+                 patch.object(oauth_login, 'receive_code', return_value=('code', 'uri', 'verifier')), \
+                 patch.object(oauth_login, 'google_http_open', side_effect=open_request), \
+                 redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+                self.assertEqual(oauth_login.main(), 1)
+            self.assertEqual(output.read_text(), 'prior credentials' if config_changed else 'concurrently published credentials')
+            self.assertEqual(err.getvalue().strip(), 'oauth_destination_changed' if config_changed else 'oauth_output_changed')
