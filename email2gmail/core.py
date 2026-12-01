@@ -87,7 +87,7 @@ class Config:
     credentials_file: str = '~/.config/email2gmail/secrets.env'
     telegram_file: str = '~/.config/email2gmail/secrets.env'
     state_dir: str = '~/.local/state/email2gmail/runtime'
-    gmail_credentials_file: str = '~/.config/gws/credentials.json'
+    gmail_credentials_file: str = '~/.config/google-oauth/credentials.json'
     gmail_label: str = 'Email2Gmail'
     initial_days: int = 30  # -1 = all, 0 = only future UIDLs
     max_messages: int = 25

@@ -42,7 +42,7 @@ class GmailRESTTests(unittest.TestCase):
             Config.load(path)
         self.assertEqual(len(emitted), 1)
         self.assertIn('gws_bin is deprecated and ignored', str(emitted[0].message))
-        self.assertEqual(cfg.gmail_credentials_file, '~/.config/gws/credentials.json')
+        self.assertEqual(cfg.gmail_credentials_file, '~/.config/google-oauth/credentials.json')
         path.write_text(path.read_text().replace('gws_bin = "/missing/retired-tool"',
                                                   'gmail_credentials_file = "~/custom/oauth.json"'))
         self.assertEqual(Config.load(path).gmail_credentials_file, '~/custom/oauth.json')

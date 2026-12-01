@@ -69,9 +69,11 @@ a duplicate or a missing message. The tool is built around that problem:
    ```
 
    The command checks the Gmail profile with the new token before writing
-   `~/.config/email2gmail/gmail-oauth.json`. It checks `gmail_account` when it is configured.
-   Use `--config PATH` for a custom bridge config. Use `--output PATH` with the same path in
-   `gmail_credentials_file` for a custom credentials location. Replacing an existing credentials
+   `~/.config/email2gmail/gmail-oauth.json` and checks `gmail_account` when it is configured.
+   The sample config points `gmail_credentials_file` at that file. If the key is omitted,
+   the bridge reads `~/.config/google-oauth/credentials.json`. Use `--config PATH` for a custom
+   bridge config. To use a custom credentials location, pass `--output PATH` and set
+   `gmail_credentials_file` to the same path. Replacing an existing credentials
    file requires `--force`. If the configured destination or existing file changes during
    login, publishing stops and keeps the current file. On a remote host, run with
    `--port PORT` and forward that loopback
