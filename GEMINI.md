@@ -9,6 +9,6 @@
 - Preserve MIME bytes and original semantic headers. Telegram summaries contain counts/status only.
 - Monitoring (`health`) stays read-only and exposes only fixed codes, counts, and scan age. A fresh scan alone does not prove successful delivery.
 - Use CLI `ignore` only after operator review of a blocked ref; preserve source, spool, and the recorded error while removing that item from active monitoring.
-- Use CLI `requeue` only after operator review of one exact `gmail_search_limit` token: `attempts=0` with a hash-verified spool may return to `prepared`; `attempts>0` only resumes search as `importing` and must never be resent because a search found nothing. Keep immutable requeue history.
+- Requeue one operator-reviewed token under the sync lock and retain immutable history. Search-limit blocks with prior attempts resume search. An importing row may return to prepared only with a verified spool, no candidate ID, and empty Message-ID searches at least six hours apart. Recheck before POST.
 - Run `python3 -m unittest discover -s tests -v` for delivery/state changes.
 - Keep AGENTS.md, CLAUDE.md, GEMINI.md, and .grok/rules/GROK.md aligned.

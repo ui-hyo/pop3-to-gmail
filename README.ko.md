@@ -95,7 +95,9 @@ python3 -m email2gmail.cli requeue
 python3 -m email2gmail.cli requeue <ref> --token <token> --apply
 ```
 
-한 번도 전송하지 않은 항목(`attempts=0`)은 spool 내용이 기록된 해시와 일치할 때만 `prepared`로 돌아가며, 전송 전에 Gmail 검색을 다시 거칩니다. 전송을 시도한 적이 있는 항목(`attempts>0`)은 Gmail에 이미 반영되었을 수 있으므로 `importing`으로 검색만 재개하고, 검색 결과가 없어도 재전송하지 않습니다. `attempts=0` 항목의 spool이 없거나 해시가 다를 때, 또는 `attempts>0` 항목에 기록된 marker·fingerprint가 없을 때는 `not_eligible`이며 변경하지 않습니다. 적용은 수집 lock 안에서 최신 상태로 token을 다시 확인하고 변경 불가 `requeue_history` 기록을 남깁니다. 같은 항목이 다시 막히면 새 token이 발급되고 이전 token은 거부됩니다. Gmail 시간 예산 부족은 `blocked`가 되지 않으므로 이 명령은 검색 결과가 한 페이지를 넘어 막힌 항목에만 필요합니다.
+검색 한도 초과로 막힌 항목은 전송 0회이고 spool 해시가 일치하면 `prepared`로, 전송 이력이 있고 marker·fingerprint가 있으면 `importing`으로 돌아갑니다. 후자는 Gmail 조회만 재개합니다.
+
+미도달이 의심되는 `importing`은 운영자가 대상 계정의 전체 메일·스팸·휴지통에서 실제 수신 여부를 확인합니다. 응답 ID가 없고 정확한 Message-ID 검색이 처음 0건이 된 뒤 6시간이 지났으며 spool 해시가 일치하면 preview에 `prepared` 토큰이 표시됩니다. 적용 시 수집 lock 안에서 토큰과 계정을 확인하고 스팸·휴지통을 포함한 검색이 다시 0건이어야 합니다. 적용은 변경 불가 `requeue_history`에 남으며, 다음 수집이 POST 직전에 다시 검색합니다. 검색 지연과 실제 미도달은 검색 결과만으로 구별하기 어려우므로 수신 여부를 독립적으로 확인할 수 있는 건만 승인합니다.
 
 ### 모니터링 연동
 
@@ -108,7 +110,7 @@ python3 -m email2gmail.cli requeue <ref> --token <token> --apply
 
 ## 중복 방지와 복구
 
-SQLite 상태는 `state_dir`(기본 `~/.local/state/email2gmail/runtime`)의 `state.sqlite3`에 있습니다. 미완료 메일과 운영자가 `ignored`로 보존한 메일만 같은 디렉터리의 private `spool/`에 남기고 Gmail 성공 후 삭제합니다. 상태 DB는 삭제하거나 다른 계정과 공유하지 마세요. Gmail/POP 계정 identity가 달라지면 실행을 거부합니다. 계정 비밀번호나 Telegram 토큰 변경은 자격 증명 파일 갱신 후 다음 실행·알림에 반영됩니다. Gmail 인증을 갱신하려면 같은 대상 계정으로 위 로그인 명령을 `--force`와 함께 다시 실행합니다.
+SQLite 상태는 `state_dir`(기본 `~/.local/state/email2gmail/runtime`)의 `state.sqlite3`에 있습니다. private `spool/`의 전송 파일은 Gmail 성공 후 삭제합니다. 운영자가 보존한 메일과 구버전 부분 수신의 증거 파일(`*.partial`)은 남습니다. 상태 DB는 삭제하거나 다른 계정과 공유하지 마세요. Gmail/POP 계정 identity가 달라지면 실행을 거부합니다. 계정 비밀번호나 Telegram 토큰 변경은 자격 증명 파일 갱신 후 다음 실행·알림에 반영됩니다. Gmail 인증을 갱신하려면 같은 대상 계정으로 위 로그인 명령을 `--force`와 함께 다시 실행합니다.
 
 - `imported`: Gmail ID가 확인된 복사본
 - `existing`: 같은 Message-ID와 내용이 이미 Gmail에 있어 라벨만 추가
@@ -120,6 +122,10 @@ SQLite 상태는 `state_dir`(기본 `~/.local/state/email2gmail/runtime`)의 `st
 - `skipped`: 초기 범위 밖
 
 Gmail import에는 문서화된 idempotency key가 없습니다. 응답 유실·timeout·5xx에서는 자동 재전송을 보류하고 Message-ID 검색, 추적 헤더와 본문/헤더 fingerprint로 확인합니다. 검색 결과가 없어도 실패로 단정하지 않습니다. 오래 남은 `importing`은 관리자 확인이 필요하며 프로그램은 다른 메일을 계속 처리합니다. DB를 지우거나 상태를 수동 초기화하면 중복 위험이 생깁니다.
+
+성공 응답의 Gmail ID는 원문 조회 전에 `importing` 행에 후보로 기록합니다. 다음 실행은 그 ID를 먼저 조회하고, 첫 추적 헤더·fingerprint와 단독 소유를 확인해야 `imported`로 확정합니다. 받을 새 메일이 있으면 계정·라벨 확인 후 남은 Gmail 시간 예산의 절반을 신규 수집에 남깁니다.
+
+수집한 바이트 수가 LIST와 세 번 어긋나면 `blocked`와 `pop_size_mismatch`를 기록합니다. 해당 원본을 확인한 운영자는 `ignore <ref>`를 쓸 수 있습니다. 전송 0회인 구버전의 짧은 spool은 동일 UID의 전체 RETR 길이와 기존 원문의 접두 바이트·marker를 확인해 복구하고, 이전 spool은 `*.partial`로 보존합니다.
 
 Gmail import 요청을 보내기 전 실패로 확인된 경우 `prepared`와 이전 시도 횟수를 복원합니다. `health`의 `invalid_gmail_ids`는 이전에 `imported`로 기록됐지만 Gmail ID가 없거나 잘못된 건수를 나타냅니다. 수집이 이 건들을 검색해 자체 추적 헤더와 fingerprint가 일치한 사본의 ID를 연결합니다.
 
@@ -139,7 +145,7 @@ python3 -m email2gmail.cli cleanup
 
 삭제 intent를 DB에 먼저 기록하고 POP `DELE`를 예약한 뒤 `QUIT`의 성공 응답으로 확정합니다. 중간 실패/중단은 QUIT 없이 연결을 닫습니다. QUIT 응답을 잃으면 성공을 단정하지 않고 다음 새 목록에서 원본 부재를 확인합니다. 같은 UIDL이 같은 크기로 여전히 있으면 삭제가 확정되지 않은 것이므로 그 시도를 기록하고 같은 검증 절차를 다시 거칩니다. 크기가 다르면 UIDL 재사용일 수 있어 삭제 결과 미확정 경보를 유지합니다. Telegram 요약에 서버 정리 누적 건수와 자동 삭제 설정이 표시됩니다.
 
-일반 수집, 점검과 정리 미리보기는 POP 연결을 QUIT 없이 닫습니다. `EXPIRE 0` 서버에서는 `RETR`한 메일이 `QUIT` 때 삭제될 수 있습니다. 실제 정리는 본문 확인에 `TOP`을 우선 사용합니다. `TOP`을 거절해 `RETR`로 읽은 메일 중 삭제 보류 건이 있으면 그 세션의 삭제 예약을 확정하지 않으며, 연기 건수는 `pop_commit_deferred`에 표시합니다. 다음 실행은 연기된 UID만 새 목록·본문·라벨로 다시 확인합니다. 각 `once`는 POP에 한 번 로그인합니다. 정리 예정 회차는 수집에도 전체 본문 TOP을 우선 사용하고 LIST 크기를 대조합니다. 수집이 RETR로 전환되면 다음 회차를 정리에 배정하며 그동안 새 메일은 서버에 남습니다. `health`의 `shared_gmail_id_rows`는 같은 ID를 소유하는 기존 imported 행 수입니다. [POP3 EXPIRE](https://www.rfc-editor.org/rfc/rfc2449.html#section-6.7)
+신규 수집은 항상 `RETR`로 읽고 LIST 크기를 확인합니다. 수집 세션은 QUIT 없이 닫으며, 정리 시각이 겹치면 다음 회차를 정리에 배정합니다. 각 `once`는 POP에 한 번 로그인합니다. 정리 미리보기와 실제 삭제는 모두 새 세션에서 전체 본문 `TOP`을 우선 사용하고 서버가 거절하면 `RETR`로 검증합니다. 미리보기는 QUIT 없이 닫습니다. 실제 삭제에서는 RETR한 모든 메일에 DELE를 예약한 경우에만 QUIT를 보냅니다. 보류 RETR와 함께 연기된 정상 UID는 `pop_commit_deferred`에 표시되고 다음 실행에서 목록·본문·라벨을 다시 확인합니다. 계정·네트워크 오류와 처리 한도를 넘긴 건은 이월 목록에 남습니다. `health`의 `shared_gmail_id_rows`는 같은 Gmail ID를 소유하는 imported 행 수입니다. [POP3 EXPIRE](https://www.rfc-editor.org/rfc/rfc2449.html#section-6.7)
 
 Gmail 사본이 영구삭제되어 404가 나면 해당 원본을 보존합니다. 다른 메일은 POP 세션의 확정 조건을 충족할 때 정리합니다. 이 경우 하루 뒤 재확인하며 Telegram에 사본 없음 건수를 표시합니다. 일시 Gmail 오류·스팸/휴지통 보류는 1시간 뒤, 내용 불일치는 하루 뒤 재확인합니다. 헤더 경계가 불명확하면 헤더 일부가 fingerprint 비교에서 빠질 수 있으므로 `header_boundary_ambiguous`로 원본을 보존하고 하루 뒤 재확인합니다. 이 보류는 스팸/휴지통 보류처럼 오류로 보지 않으며 Telegram 요약에 건수를 표시합니다. 보류 메일도 한 번의 최대 점검 건수에 포함하고 스팸·휴지통은 본문을 받기 전에 라벨로 걸러냅니다. 초기 범위 밖 `skipped`와 원래 Gmail에 있던 `existing` 메일은 자동 정리 대상에 포함하지 않습니다.
 

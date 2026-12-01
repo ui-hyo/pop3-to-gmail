@@ -19,12 +19,12 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
     now = time.time() if now is None else now
     finished = False
     staging = False
+    retry_uids = remaining = set()
     try:
+        retry_uids = set(state.get('cleanup_retry_uids', [])) if apply else set()
+        remaining = retry_uids.copy()
         # Only a scheduling hint survives a rolled-back transaction. POP numbers,
         # sizes, bodies, account, ledger ownership and labels are all rechecked.
-        retry_uids = set(state.get('cleanup_retry_uids', [])) if apply else set()
-        if retry_uids:
-            state.set('cleanup_retry_uids', [])
         gmail = gmail or Gmail(cfg)
         gmail.verify_account()
         source = source or PopSource(cfg)
@@ -33,8 +33,6 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
         retrieved = set()
 
         def read_source(number):
-            if not apply:
-                return source.retrieve(number)
             data, used_retr = source.read_for_cleanup(number)
             if used_retr:
                 retrieved.add(number)
@@ -49,7 +47,12 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
 
         def hold(uid, issue, delay=3600):
             if apply:
+                unavailable = issue in ('gmail_unavailable', 'gmail_missing')
+                if unavailable and uid in retry_uids:
+                    delay = 600
                 state.update(uid, cleanup_issue=issue, cleanup_next_try=now+delay)
+                if not unavailable:
+                    remaining.discard(uid)
 
         def gmail_failure(uid, exc):
             missing = str(exc) == 'gmail_http_404'
@@ -59,9 +62,12 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
 
         candidates = []
         rows = state.db.execute("SELECT * FROM messages WHERE status='imported' AND gmail_id IS NOT NULL ORDER BY cleanup_next_try, rowid").fetchall()
+        # While a deferred UID backs off, other due candidates get ordinary cleanup turns.
+        due_retries = {r['uid'] for r in rows if r['uid'] in retry_uids and r['cleanup_next_try'] <= now}
+        remaining.intersection_update(r['uid'] for r in rows)
         for row in rows:
             uid = row['uid']
-            if retry_uids and uid not in retry_uids:
+            if due_retries and uid not in due_retries:
                 continue
             if row['cleanup_state'] == 'pending' and uid in available:
                 # Same UIDL and size in a new session proves the earlier DELE was not
@@ -73,17 +79,21 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
                 else:
                     result['pending_unresolved'] += 1
             if row['source_issue'] is not None:
+                remaining.discard(uid)
                 result['held_source_issue'] += 1
                 continue
             if uid not in available:
                 result['absent'] += 1
                 if apply and row['cleanup_state'] == 'pending':
                     state.update(uid, cleanup_state='confirmed_absent', source_deleted_at=now)
+                remaining.discard(uid)
                 continue
             if row['source_deleted_at'] is not None or not row['present']:
+                remaining.discard(uid)
                 result['held_source_issue'] += 1
                 continue
             if row['delivered_at'] is None or now-row['delivered_at'] < cfg.source_retention_days*86400:
+                remaining.discard(uid)
                 result['too_recent'] += 1
                 continue
             if apply and row['cleanup_next_try'] > now:
@@ -93,6 +103,8 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
                 break
             result['checked'] += 1
             n, size = available[uid]
+            if uid in retry_uids:
+                state.update(uid, cleanup_next_try=now+600)  # also covers interrupted POP verification
             try:
                 # Cheap metadata check avoids downloading bodies for known spam/trash.
                 if {'SPAM', 'TRASH'} & set(gmail.current_labels(row['gmail_id'])):
@@ -152,7 +164,7 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
                 for previous in staged.values():
                     state.update(previous['uid'], cleanup_state=previous['cleanup_state'],
                                  cleanup_issue=previous['cleanup_issue'])
-                state.set('cleanup_retry_uids', [row['uid'] for row in staged.values()])
+                remaining.update(row['uid'] for row in staged.values())
                 result['pop_commit_deferred'] = len(staged)
                 result['deferred'] += len(staged)
                 result['eligible'] = 0
@@ -171,6 +183,7 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
         for previous in staged.values():
             uid = previous['uid']
             state.update(uid, cleanup_state='confirmed', source_deleted_at=now, present=0, cleanup_issue=None)
+            remaining.discard(uid)
         result['deleted'] = len(staged)
         state.set('last_cleanup_ok', now)
         return result
@@ -178,3 +191,5 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
         if source is not None and not finished:
             with contextlib.suppress(Exception):
                 source.abort_deletions()
+        if remaining != retry_uids:
+            state.set('cleanup_retry_uids', sorted(remaining))

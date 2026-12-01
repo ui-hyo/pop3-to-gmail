@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import subprocess
 import time
 
 from .core import (RETAINED_HOLDS, BridgeError, Config, Gmail, PopSource, State, Telegram, atomic_write, digest, lock,
-                   notify, recover, safe_error, sync)
+                   notify, recover, safe_error, sync, verified_spool)
 
 
 def status(cfg):
@@ -157,13 +158,17 @@ def ignore_message(cfg, ref):
 
 
 def requeue_plan(state, row):
-    """Safe next status for a gmail_search_limit block, or None.
-
-    attempts=0 means no import was ever sent (intent is committed before the
-    call), so a hash-verified payload may wait again as prepared: deliver always
-    searches Gmail before importing.  attempts>0 may have landed in Gmail, so it
-    only resumes reconciliation as importing, which never resends.
-    """
+    """Return the action covered by a single, operator-reviewed token."""
+    if row['status'] == 'importing':
+        if ('empty_since' not in row.keys() or row['empty_since'] is None
+                or time.time()-row['empty_since'] < 6*3600 or row['candidate_id']
+                or not row['mid'] or not row['marker'] or not row['fingerprint'] or row['attempts'] < 1):
+            return None
+        try:
+            verified_spool(state.get('identity'), row, state.spool(row['uid']))
+        except (OSError, BridgeError):
+            return None
+        return 'prepared'
     if row['attempts'] == 0:
         path = state.spool(row['uid'])
         verified = bool(row['sha'] and row['mid'] and row['fingerprint'] and path.is_file()
@@ -182,11 +187,12 @@ def requeue_generation(state, uid):
 def requeue_token(state, row, action):
     return digest(json.dumps(['requeue', state.get('identity'), row['uid'], row['status'], row['error'],
                               row['attempts'], row['sha'], row['mid'], row['marker'], row['fingerprint'],
+                              row['empty_since'] if 'empty_since' in row.keys() else None,
                               action, requeue_generation(state, row['uid'])], separators=(',', ':')).encode())
 
 
 def requeue_blocked(cfg, ref=None, token=None, apply=False):
-    """Preview or requeue one reviewed gmail_search_limit block; never resends blindly."""
+    """Preview offline. Apply one exact token under the collection lock."""
     if ref is not None and (len(ref) != 16 or any(c not in '0123456789abcdef' for c in ref)):
         raise BridgeError('invalid_message_ref')
     if apply and (ref is None or token is None or len(token) != 64
@@ -197,7 +203,7 @@ def requeue_blocked(cfg, ref=None, token=None, apply=False):
 
     def inspect(state):
         rows = [r for r in state.db.execute(
-                    "SELECT * FROM messages WHERE status='blocked' AND error='gmail_search_limit'")
+                    "SELECT * FROM messages WHERE (status='blocked' AND error='gmail_search_limit') OR status='importing'")
                 if ref is None or digest(r['uid'].encode())[:16] == ref]
         if ref is not None and not rows:
             raise BridgeError('requeue_candidate_not_found')
@@ -226,11 +232,17 @@ def requeue_blocked(cfg, ref=None, token=None, apply=False):
                     raise BridgeError('requeue_not_eligible')
                 if token != requeue_token(state, row, action):
                     raise BridgeError('requeue_exception_changed')
+                if row['status'] == 'importing':
+                    gmail = Gmail(cfg)
+                    gmail.verify_account()
+                    _, _, empty = gmail.find_match(row, None, with_empty=True)
+                    if not empty:
+                        state.update(row['uid'], empty_since=None)
+                        raise BridgeError('requeue_mailbox_not_empty')
                 with state.db:
                     state.db.execute('INSERT INTO requeue_history VALUES(?,?,?,?,?,?,?)',
                                      (token, row['uid'], row['status'], row['error'], row['attempts'], action, time.time()))
-                    state.db.execute("UPDATE messages SET status=?, error=NULL, next_try=0 "
-                                     "WHERE uid=? AND status='blocked' AND error='gmail_search_limit'",
+                    state.db.execute("UPDATE messages SET status=?, error=NULL, empty_since=NULL, next_try=0 WHERE uid=?",
                                      (action, row['uid']))
                 return {'requeued': True, 'ref': ref, 'status': action,
                         'resend_allowed': action == 'prepared'}
@@ -255,15 +267,17 @@ def once(cfg, max_messages=None, force_notice=False):
             source = None
             try:
                 gmail = Gmail(cfg)
-                label = recover(cfg, state, gmail, time.time(), max_messages)
-                source = PopSource(cfg)
+                try:
+                    source = PopSource(cfg)
+                except Exception:
+                    recover(cfg, state, gmail, time.time(), max_messages)
+                    raise
                 # A RETR used for collection must never be committed by cleanup.
                 # Reserve the next timer tick when both jobs need POP bodies.
-                reserved = cfg.source_cleanup_enabled and (state.get('cleanup_scan_only') or state.get('cleanup_retry_uids'))
-                cleanup_due = cfg.source_cleanup_enabled and (reserved or
+                reserved = cfg.source_cleanup_enabled and state.get('cleanup_scan_only')
+                cleanup_due = cfg.source_cleanup_enabled and (reserved or state.get('cleanup_retry_uids') or
                     time.time()-state.get('last_cleanup_attempt', 0) >= cfg.cleanup_interval_seconds)
-                must_close = sync(cfg, state, gmail, source, time.time(), max_messages, label=label,
-                                  scan_only=bool(reserved), cleanup_due=bool(cleanup_due))
+                must_close = sync(cfg, state, gmail, source, time.time(), max_messages, scan_only=bool(reserved))
                 if cleanup_due:
                     if must_close:
                         state.set('cleanup_scan_only', True)
@@ -343,12 +357,12 @@ def main():
     run.add_argument('--max-messages', type=int)
     run.add_argument('--notify', action='store_true', help='Send an immediate operator summary')
     sub.add_parser('status', help='Local status only; no network access')
-    sub.add_parser('rollback-check', help='Check authenticated POP retention before restoring a legacy client')
+    rollback = sub.add_parser('rollback-check', help='Check authenticated POP retention before restoring a legacy client')
+    rollback.add_argument('--legacy-state-dir', type=Path, help='Frozen state directory from the RETR/QUIT revision')
     sub.add_parser('health', help='Read-only state and user-timer checks for monitoring')
     ignoring = sub.add_parser('ignore', help='Acknowledge one reviewed blocked message; keep source and spool')
     ignoring.add_argument('ref', help='16-character opaque ref from status output')
-    requeue = sub.add_parser('requeue', help='Preview or requeue one reviewed gmail_search_limit block; '
-                             'attempted imports only resume Gmail search, never resend')
+    requeue = sub.add_parser('requeue', help='Review a search-limit block or a persistently empty Message-ID search')
     requeue.add_argument('ref', nargs='?', help='16-character opaque ref from preview')
     requeue.add_argument('--token', help='Exact requeue token from preview')
     requeue.add_argument('--apply', action='store_true', help='Requeue this one reviewed item')
@@ -401,8 +415,8 @@ def main():
         if args.command == 'rollback-check':
             source = PopSource(cfg)
             try:
-                source.check_legacy_rollback()
-                print(json.dumps({'legacy_pop_retention': 'verified'}))
+                evidence = source.check_legacy_rollback(replace(cfg, state_dir=args.legacy_state_dir or cfg.state))
+                print(json.dumps({'legacy_pop_retention': 'verified', **evidence}))
             finally:
                 source.close()
             return 0

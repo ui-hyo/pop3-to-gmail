@@ -329,7 +329,7 @@ class EvidenceTests(unittest.TestCase):
         rollback = doc.rsplit('\n## ', 1)[1]
         self.assertIn('python3 -m email2gmail.cli rollback-check', rollback)
         for caps, expected in [([b'EXPIRE 0'], 1), ([b'UIDL'], 1), ([b'EXPIRE 0', b'EXPIRE NEVER'], 1),
-                               ([b'EXPIRE'], 1), (None, 1), ([b'EXPIRE never'], 0), ([b'EXPIRE 7'], 0)]:
+                               ([b'EXPIRE'], 1), (None, 1), ([b'EXPIRE never'], 0), ([b'EXPIRE 7'], 1)]:
             pop = wire_source({})
             if caps is None:
                 pop.p._longcmd.side_effect = poplib.error_proto(b'-ERR CAPA unavailable')

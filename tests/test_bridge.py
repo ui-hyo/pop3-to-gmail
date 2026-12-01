@@ -59,7 +59,7 @@ class FakeGmail:
     def add_label(self, gid, label): self.labels.append((gid, label))
     def raw(self, gid): return self.stored[gid]
 
-    def find_match(self, row, label, with_kind=False):
+    def find_match(self, row, label, with_kind=False, *, with_empty=False):
         # Same preference as Gmail.find_match: this row's own marker copy first.
         found = None, False
         if self.visible:
@@ -70,6 +70,9 @@ class FakeGmail:
                 if row['mid'] and message_id(raw) == row['mid'] and fingerprint(raw) == row['fingerprint'] \
                         and found[0] is None:
                     found = gid, False
+        if with_empty:
+            empty = bool(row['mid']) and not any(self.visible and message_id(raw) == row['mid'] for raw in self.stored.values())
+            return *found, empty
         return found if with_kind else found[0]
 
     def import_mail(self, path, label, dated):
