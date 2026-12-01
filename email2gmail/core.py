@@ -219,7 +219,7 @@ class State:
             raise BridgeError('state_account_mismatch')
         self.db.execute("CREATE INDEX IF NOT EXISTS imported_gmail_ids ON messages(gmail_id) WHERE status='imported'")
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(messages)')}
-        for name, kind in [('candidate_id', 'TEXT'), ('empty_since', 'REAL'),
+        for name, kind in [('candidate_id', 'TEXT'), ('empty_since', 'REAL'), ('priority_at', 'REAL'),
                            ('size_mismatches', 'INTEGER NOT NULL DEFAULT 0'), ('prepared_size', 'INTEGER'), ('cleanup_state', 'TEXT'), ('source_deleted_at', 'REAL'),
                            ('cleanup_issue', 'TEXT'), ('cleanup_next_try', 'REAL NOT NULL DEFAULT 0'), ('source_issue', 'TEXT')]:
             if name not in columns:
@@ -386,6 +386,10 @@ def pop_size_matches(raw, size):
     return len(raw) == size
 
 
+# Audited legacy collector whose ordinary collection sends RETR followed by QUIT.
+LEGACY_QUIT_REVISION = '5c9ccd56aa5dac3c790336f531885178e12f1572'
+
+
 class PopSource:
     def __init__(self, cfg):
         secrets = read_secrets(Path(cfg.credentials_file).expanduser(), {POP_USER_KEY, POP_PASSWORD_KEY})
@@ -425,32 +429,52 @@ class PopSource:
     def listing(self):
         return parse_pop_listing(self.p.list()[1], self.p.uidl()[1])
 
-    def check_legacy_rollback(self, cfg):
+    def check_legacy_rollback(self, cfg, legacy_dir=None, *, record=False):
         # PASS has completed. Keep duplicate CAPA tags visible instead of using poplib.capa().
         try:
             lines = self.p._longcmd('CAPA')[1]
         except poplib.error_proto:
             raise BridgeError('rollback_retention_unknown') from None
+        capa = sorted(line.decode('ascii') for line in lines)
         policies = [parts[1:] for parts in map(bytes.split, lines) if parts and parts[0].upper() == b'EXPIRE']
+        receipt = cfg.state/'rollback-receipt.json'
         if policies:
             if len(policies) != 1 or len(policies[0]) != 1:
                 raise BridgeError('rollback_retention_unknown')
             if policies[0][0].upper() != b'NEVER':
                 raise BridgeError('rollback_unsafe_expire')
-            return {'basis': 'expire_never'}
-        # This is the same-account backup taken while the legacy RETR/QUIT client was in use.
-        # A database already migrated by this client cannot establish that history.
-        with contextlib.closing(State(cfg, readonly=True)) as legacy:
-            if 'prepared_size' in {col[1] for col in legacy.db.execute('PRAGMA table_info(messages)')}:
+            evidence = {'basis': 'expire_never', 'matched': 0}
+        elif not record and receipt.is_file():
+            saved = json.loads(receipt.read_bytes())
+            if (saved.get('identity') == cfg.identity and saved.get('capa') == capa
+                    and saved.get('collector_revision') == LEGACY_QUIT_REVISION
+                    and saved.get('basis') == 'legacy_retained_uids' and type(saved.get('matched')) is int
+                    and saved['matched'] >= 3 and isinstance(saved.get('checked_at'), (float, int))
+                    and saved['checked_at'] > 0):
+                return {'basis': 'cutover_receipt', 'matched': saved['matched']}
+        if record or not policies:
+            if legacy_dir is None:
                 raise BridgeError('rollback_legacy_evidence_required')
-            sizes = {uid: size for _, uid, size in self.listing()}
-            rows = legacy.db.execute("""SELECT uid, size FROM messages WHERE status='imported' AND attempts>0
-                AND valid_gmail_id(gmail_id) AND present=1 AND source_issue IS NULL AND cleanup_state IS NULL
-                AND source_deleted_at IS NULL AND delivered_at>0 AND delivered_at<=?""", (time.time()-30*86400,))
-            matches = sum(sizes.get(uid) == size for uid, size in rows)
+            try:
+                revision = (legacy_dir/'collector-revision').read_text(encoding='ascii').strip()
+            except (OSError, UnicodeError):
+                raise BridgeError('rollback_legacy_revision_required') from None
+            if not re.fullmatch('[0-9a-f]{40}', revision) or (not policies and revision != LEGACY_QUIT_REVISION):
+                raise BridgeError('rollback_legacy_revision_unknown')
+        if not policies:
+            with contextlib.closing(State(dataclasses.replace(cfg, state_dir=legacy_dir), readonly=True)) as legacy:
+                sizes = {uid: size for _, uid, size in self.listing()}
+                rows = legacy.db.execute("""SELECT uid, size FROM messages WHERE status='imported' AND attempts>0
+                    AND valid_gmail_id(gmail_id) AND present=1 AND source_issue IS NULL AND cleanup_state IS NULL
+                    AND source_deleted_at IS NULL AND delivered_at>0 AND delivered_at<=?""", (time.time()-30*86400,))
+                matches = sum(sizes.get(uid) == size for uid, size in rows)
             if matches < 3:
                 raise BridgeError('rollback_insufficient_retention_evidence')
-            return {'basis': 'legacy_retained_uids', 'matched': matches}
+            evidence = {'basis': 'legacy_retained_uids', 'matched': matches}
+        if record:
+            data = dict(evidence, checked_at=time.time(), identity=cfg.identity, capa=capa, collector_revision=revision)
+            atomic_write(receipt, json.dumps(data).encode())
+        return evidence
 
     def retrieve(self, number):
         # poplib.retr caps each line at 2048 bytes, but real HTML mail exceeds that.
@@ -915,13 +939,10 @@ class Gmail:
         """
         found = self._find_match(row, label)
         if with_empty:
-            return found  # (ID, owned copy, exact Message-ID query returned zero rows)
+            return found  # (ID, owned copy, query returned zero rows)
         return found[:2] if with_kind else found[0]
 
     def _find_match(self, row, label):
-        # No searchable ID and no earlier attempt: no remote side effect to reconcile.
-        if not row['mid'] and row['attempts'] == 0:
-            return None, False, False
         params = {'maxResults': 25, 'includeSpamTrash': True}
         if row['mid']:
             params['q'] = 'rfc822msgid:'+row['mid']
@@ -951,12 +972,11 @@ class Gmail:
                 return gid, True, False
             if kind == 'matching' and row['mid'] and foreign is None:
                 foreign = gid
+        if data.get('nextPageToken'):
+            raise BridgeError('gmail_search_limit')
         if foreign is not None:
             return foreign, False, False
-        if data.get('nextPageToken'):
-            # Keep payload and surface operator action; never loop over an unbounded mailbox.
-            raise BridgeError('gmail_search_limit')
-        return None, False, bool(row['mid']) and not ids
+        return None, False, not ids
 
     @staticmethod
     def _search_ids(data, limit):
@@ -1112,51 +1132,53 @@ def preserve_partial_spool(cfg, row, path, original):
 
 def lookup_import(gmail, row, label):
     candidate = row['candidate_id']
+    mismatch = False
     if candidate:
         try:
             if copy_match_kind(row, gmail.raw(candidate)) == 'own':
                 return candidate, True, False
+            mismatch = True
         except GmailError as exc:
             if str(exc) != 'gmail_http_404':
                 raise
-    return gmail.find_match(row, label, with_empty=True)
+    match = gmail.find_match(row, label, with_empty=True)
+    if mismatch and not match[1]:
+        raise GmailError('gmail_import_copy_mismatch')
+    return match
 
 
 def deliver(cfg, state, gmail, row, label, now):
     uid = row['uid']
-    if row['status'] == 'importing':
-        gid, own, empty = lookup_import(gmail, row, label)
-        path = state.spool(uid)
-        if gid:
-            check_legacy_spool(cfg, row, path)
-        if gid and own:
-            state.record_import_id(uid, gid, status='imported', candidate_id=None, empty_since=None, error=None, delivered_at=now)
-            path.unlink(missing_ok=True)
-        elif gid and not row['candidate_id']:
-            # Only another identical copy is visible: same outcome as the prepared
-            # path (label it, keep the source forever as 'existing'), never resend.
-            gmail.add_label(gid, label)
-            state.update(uid, status='existing', gmail_id=gid, error=None)
-            path.unlink(missing_ok=True)
-        else:
-            since = (row['empty_since'] or now) if empty and not row['candidate_id'] else None
-            state.update(uid, empty_since=since, next_try=now+120)
-        return
-    if row['status'] != 'prepared' or row['next_try'] > now:
+    pending = row['status'] == 'importing'
+    if not pending and (row['status'] != 'prepared' or row['next_try'] > now):
         return
     path = state.spool(uid)
-    raw = verified_spool(cfg.identity, row, path)
-    match = gmail.find_match(row, label)
-    if match:
-        gmail.add_label(match, label)
-        state.update(uid, status='existing', gmail_id=match, error=None)
+    raw = None if pending else verified_spool(cfg.identity, row, path)
+    gid, own, empty = lookup_import(gmail, row, label)
+    if gid and (own or not row['candidate_id']):
+        if pending:
+            check_legacy_spool(cfg, row, path)
+        if own:
+            state.record_import_id(uid, gid, status='imported', candidate_id=None, empty_since=None,
+                                   error=None, delivered_at=now)
+        else:
+            gmail.add_label(gid, label)
+            state.update(uid, status='existing', gmail_id=gid, error=None)
         path.unlink(missing_ok=True)
+        return
+    if pending:
+        # For a saved ID, an empty exact search counts only after its direct GET returned 404.
+        since = (row['empty_since'] or now) if row['mid'] and empty else None
+        state.update(uid, empty_since=since, next_try=now+120)
+        return
+    if not empty:
+        state.update(uid, status='blocked', error='gmail_search_conflict')
         return
     dated = message_date(raw) is not None
     del raw
     if hasattr(gmail, 'time_left') and gmail.time_left() < IMPORT_MIN_SECONDS:
         raise GmailError('cycle_time_budget', unsent=True)
-    state.update(uid, status='importing', attempts=row['attempts']+1, error=None, empty_since=None, next_try=now+120)
+    state.update(uid, status='importing', attempts=row['attempts']+1, candidate_id=None, error=None, empty_since=None, next_try=now+120)
     try:
         gid = gmail.import_mail(path, label, dated)
     except GmailError as e:
@@ -1193,18 +1215,28 @@ def recover(cfg, state, gmail, now, max_messages=None, *, reserve_for_new=False)
     label = gmail.label()
     budget = max_messages or cfg.max_messages
     waiting = state.db.execute(
-        f"SELECT * FROM messages WHERE (status IN ('importing','prepared') OR ({state.INVALID_IMPORTED_ID})) "
-        "AND next_try<=? ORDER BY next_try, rowid LIMIT ?", (now, budget)).fetchall()
-    # Cap even a single paged search or slow GET at its share of this poll.
+        f"SELECT *, CASE WHEN priority_at<=? THEN priority_at END AS overdue FROM messages "
+        f"WHERE (status IN ('importing','prepared') OR ({state.INVALID_IMPORTED_ID})) AND next_try<=? "
+        "ORDER BY overdue IS NULL, overdue, next_try, rowid LIMIT ?", (now, now, budget)).fetchall()
+    # An overdue row gets a whole turn. Consecutive full turns must still leave room for arrivals.
+    new_turn = state.get('reserve_next_recovery', False)
+    full_turn = bool(reserve_for_new and waiting and waiting[0]['overdue'] is not None and not new_turn)
+    if full_turn != new_turn:
+        state.set('reserve_next_recovery', full_turn)
+    if full_turn:
+        waiting = waiting[:1]
     deadline = getattr(gmail, 'deadline', None)
     try:
-        if reserve_for_new and deadline is not None:
+        if reserve_for_new and not full_turn and deadline is not None:
             gmail.deadline -= max(0, gmail.time_left()) / 2
         for row in waiting:
             if hasattr(gmail, 'time_left') and gmail.time_left() < 5:
                 break
             # Fairness survives a hard service timeout during a remote call.
-            state.update(row['uid'], next_try=now+120)
+            priority_at = row['priority_at']
+            if priority_at is None or full_turn or (not reserve_for_new and row['overdue'] is not None):
+                priority_at = now+1800
+            state.update(row['uid'], next_try=now+120, priority_at=priority_at)
             repair = row['status'] == 'imported'
             try:
                 if repair:
@@ -1217,11 +1249,13 @@ def recover(cfg, state, gmail, now, max_messages=None, *, reserve_for_new=False)
                     # The invalid ID remains visible in health and will be retried.
                     continue
                 values = {'error': safe_error(e), 'next_try': now+120, 'empty_since': None}
-                if (str(e) == 'pop_size_mismatch' and row['status'] == 'prepared'
-                        and row['attempts'] == 0 and row['prepared_size'] is None):
-                    values.update(status='blocked' if row['source_issue'] else 'new', next_try=0)
-                if str(e) == 'gmail_search_limit' and not row['candidate_id']:
-                    values['status'] = 'blocked'
+                if str(e) == 'pop_size_mismatch' and row['status'] == 'prepared':
+                    recapture = row['attempts'] == 0 and row['prepared_size'] is None and not row['source_issue']
+                    values.update(status='new' if recapture else 'blocked', next_try=0)
+                if str(e) == 'gmail_search_limit':
+                    values['status'] = 'importing' if row['candidate_id'] else 'blocked'
+                if str(e) == 'gmail_import_copy_mismatch' and row['candidate_id']:
+                    values['status'] = 'importing'
                 state.update(row['uid'], **values)
     finally:
         if deadline is not None:
@@ -1284,8 +1318,9 @@ def sync(cfg, state, gmail, source, now, max_messages=None, label=None, *, scan_
             # Missing dates are included, never silently discarded.
             payload, mid, marker = prepare(original, cfg.identity, uid)
             atomic_write(state.spool(uid), payload)
-            state.update(uid, status='prepared', prepared_size=size, size_mismatches=0, error=None, next_try=0, sha=digest(payload),
-                         fingerprint=fingerprint(payload), mid=mid, marker=marker)
+            state.update(uid, status='prepared', prepared_size=size, size_mismatches=0, error=None,
+                         next_try=0, priority_at=now+1800, sha=digest(payload), fingerprint=fingerprint(payload),
+                         mid=mid, marker=marker)
             del original, payload
             deliver(cfg, state, gmail, state.row(uid), label, now)
         except Exception as e:

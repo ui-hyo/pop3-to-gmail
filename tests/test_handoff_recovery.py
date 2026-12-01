@@ -1,6 +1,7 @@
 """Restart, operator and rollback boundaries of the POP/Gmail handoff."""
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 import sqlite3
 import unittest
 from unittest.mock import patch
@@ -55,7 +56,7 @@ class HandoffTests(unittest.TestCase):
         self.sync(items, self.now+121)
         self.assertEqual((self.state.row('u')['status'], http.imports), ('imported', 1))
 
-    def test_candidate_id_and_nonempty_or_unsearchable_ids_never_offer_resend(self):
+    def test_only_confirmed_candidate_absence_and_exact_empty_search_offer_resend(self):
         http = self.http()
         items = {'candidate': mail()}
         http.failures['messages.get'] = [404]
@@ -71,7 +72,9 @@ class HandoffTests(unittest.TestCase):
         with patch('time.time', return_value=self.now+24*3600):
             results = cli.requeue_blocked(self.cfg)['messages']
         self.assertEqual(len(results), 3)
-        self.assertTrue(all(row['token'] is None for row in results))
+        by_ref = {row['ref']: row for row in results}
+        self.assertEqual(by_ref[core.digest(b'candidate')[:16]]['action'], 'prepared')
+        self.assertTrue(all(by_ref[core.digest(uid)[:16]]['token'] is None for uid in (b'foreign', b'invalid')))
         self.assertEqual(http.imports, 1)
 
     def test_late_copy_after_operator_confirmation_preempts_the_next_post(self):
@@ -88,7 +91,7 @@ class HandoffTests(unittest.TestCase):
                          ('importing', 'prepared'))
         http.add('late', self.state.spool('u').read_bytes(), ['SPAM'])
         self.sync(items, later+121)
-        self.assertEqual((self.state.row('u')['status'], http.imports), ('existing', 0))
+        self.assertEqual((self.state.row('u')['status'], self.state.row('u')['gmail_id'], http.imports), ('imported', 'late', 0))
 
     def test_interrupted_recapture_preserves_both_payloads_until_commit(self):
         raw = mail(mid=None) + b'end\r\n'
@@ -171,6 +174,7 @@ class HandoffTests(unittest.TestCase):
         # Frozen pre-cutover database, with the legacy schema.
         legacy = self.cfg.state/'legacy'
         legacy.mkdir()
+        (legacy/'collector-revision').write_text(core.LEGACY_QUIT_REVISION)
         with sqlite3.connect(legacy/'state.sqlite3') as db:
             self.state.db.backup(db)
             db.execute('ALTER TABLE messages DROP COLUMN prepared_size')
@@ -298,3 +302,189 @@ class HandoffTests(unittest.TestCase):
         with patch('time.time', return_value=self.now+121+6*3600):
             self.assertIsNone(cli.requeue_blocked(self.cfg)['messages'][0]['token'])
         self.assertTrue(self.state.spool('u').exists())
+
+    def test_round5_restored_archive_blocks_post_even_if_fingerprint_changed(self):
+        http = self.http()
+        items = {'u': mail()}
+        http.drop_import = True
+        self.sync(items, self.now)
+        self.sync(items, self.now+120)
+        later = self.now+120+6*3600
+        with patch('time.time', return_value=later):
+            entry, = cli.requeue_blocked(self.cfg)['messages']
+            cli.requeue_blocked(self.cfg, entry['ref'], entry['token'], apply=True)
+        http.add('archive', b'X-Archive: restored\r\n'+self.state.spool('u').read_bytes())
+        self.sync(items, later+120)
+        self.assertEqual((http.imports, self.state.row('u')['status']), (0, 'blocked'))
+        self.assertTrue(self.state.spool('u').exists())
+
+    def test_round5_own_copy_found_before_first_post_is_imported(self):
+        http = self.http()
+        raw = mail()
+        payload, _, _ = core.prepare(raw, self.cfg.identity, 'u')
+        http.add('archive', payload)
+        self.sync({'u': raw}, self.now)
+        row = self.state.row('u')
+        self.assertEqual((row['status'], row['gmail_id'], http.imports), ('imported', 'archive', 0))
+        self.assertEqual(row['delivered_at'], self.now)
+
+    def test_round5_aged_prepared_gets_time_to_finish_with_continuous_arrivals(self):
+        http = self.http()
+        items = {'old': mail()}
+        http.failures['messages.import'] = [429]
+        self.sync(items, self.now)
+        self.assertEqual(self.state.row('old')['status'], 'prepared')
+        for n in range(1, 18):
+            items[f'new{n}'] = mail(f'new{n}@example.org')
+            http.durations['messages.list'] = [95]
+            self.sync(items, self.now+120*n)
+            if self.state.row('old')['status'] == 'imported':
+                break
+        self.assertEqual(self.state.row('old')['status'], 'imported')
+        self.assertGreaterEqual(n, 15)
+        self.assertEqual(self.state.row('new1')['status'], 'imported')
+
+    def test_round5_mid_null_requires_operator_mailbox_flag_and_token_to_ignore(self):
+        http = self.http()
+        items = {'u': mail('work.1@[192.0.2.7]')}
+        http.drop_import = True
+        self.sync(items, self.now)
+        self.assertIsNone(self.state.row('u')['mid'])
+        stored = self.state.spool('u').read_bytes()
+        entry, = cli.requeue_blocked(self.cfg, gmail_reviewed=True)['messages']
+        self.assertEqual(entry['action'], 'ignored')
+        with self.assertRaises(core.BridgeError):
+            cli.requeue_blocked(self.cfg, entry['ref'], entry['token'], apply=True)
+        with self.assertRaises(core.BridgeError):
+            cli.requeue_blocked(self.cfg, entry['ref'], '0'*64, apply=True, gmail_reviewed=True)
+        cli.requeue_blocked(self.cfg, entry['ref'], entry['token'], apply=True, gmail_reviewed=True)
+        self.assertEqual((self.state.row('u')['status'], http.imports), ('ignored', 0))
+        self.assertEqual(self.state.spool('u').read_bytes(), stored)
+        self.assertEqual(self.state.db.execute('SELECT to_status FROM requeue_history').fetchone()[0], 'ignored')
+
+    def test_round5_candidate_404_requeue_rechecks_id_before_post(self):
+        http = self.http()
+        items = {'u': mail()}
+        http.failures['messages.get'] = [404]
+        self.sync(items, self.now)
+        gid = self.state.row('u')['candidate_id']
+        original = http.messages.pop(gid)
+        self.sync(items, self.now+120)
+        later = self.now+120+6*3600
+        with patch('time.time', return_value=later):
+            entry, = cli.requeue_blocked(self.cfg)['messages']
+            self.assertEqual(entry['action'], 'prepared')
+            http.messages[gid] = original
+            with self.assertRaises(core.BridgeError):
+                cli.requeue_blocked(self.cfg, entry['ref'], entry['token'], apply=True)
+            http.messages.pop(gid)
+        self.sync(items, later+120)
+        later += 120+6*3600
+        with patch('time.time', return_value=later):
+            entry, = cli.requeue_blocked(self.cfg)['messages']
+            cli.requeue_blocked(self.cfg, entry['ref'], entry['token'], apply=True)
+        http.messages[gid] = original
+        http.requests.clear()
+        self.sync(items, later+120)
+        self.assertEqual((self.state.row('u')['gmail_id'], http.imports), (gid, 1))
+        self.assertNotIn('messages.list', [op for op, _, _ in http.requests])
+
+    def test_candidate_absent_at_apply_and_preflight_can_be_sent_once_after_review(self):
+        http = self.http()
+        items = {'u': mail()}
+        http.failures['messages.get'] = [404]
+        self.sync(items, self.now)
+        gid = self.state.row('u')['candidate_id']
+        del http.messages[gid]
+        self.sync(items, self.now+120)
+        later = self.now+120+6*3600
+        with patch('time.time', return_value=later):
+            entry, = cli.requeue_blocked(self.cfg)['messages']
+            cli.requeue_blocked(self.cfg, entry['ref'], entry['token'], apply=True)
+        http.requests.clear()
+        self.sync(items, later+120)
+        self.sync(items, later+240)
+        sends = [op for op, _, _ in http.requests if op.startswith('messages.')]
+        self.assertEqual(sends[:3], ['messages.get', 'messages.list', 'messages.import'])
+        self.assertEqual((self.state.row('u')['status'], len(http.messages), sends.count('messages.import')),
+                         ('imported', 1, 1))
+
+    def test_persistent_mismatched_response_id_allows_only_reviewed_ignore(self):
+        http = self.http()
+        items = {'u': mail()}
+        http.failures['messages.get'] = [404]
+        self.sync(items, self.now)
+        gid = self.state.row('u')['candidate_id']
+        http.add(gid, mail('other@example.org'))
+        self.sync(items, self.now+120)
+        later = self.now+8*3600
+        self.sync(items, later)
+        with patch('time.time', return_value=later):
+            self.assertIsNone(cli.requeue_blocked(self.cfg)['messages'][0]['token'])
+            entry, = cli.requeue_blocked(self.cfg, gmail_reviewed=True)['messages']
+            args = ['bridge', 'requeue', entry['ref'], '--gmail-reviewed', '--token', entry['token'], '--apply']
+            with patch('sys.argv', args), patch.object(cli.Config, 'load', return_value=self.cfg), redirect_stdout(StringIO()):
+                self.assertEqual(cli.main(), 0)
+        row = self.state.row('u')
+        self.assertEqual((row['status'], row['candidate_id'], http.imports), ('ignored', gid, 1))
+        self.assertTrue(self.state.spool('u').exists())
+
+    def test_unsearchable_first_import_holds_on_nonempty_label_then_can_recheck(self):
+        http = self.http()
+        http.add('prior', mail(), ['L1'])
+        items = {'u': mail('work.1@[192.0.2.7]')}
+        self.sync(items, self.now)
+        self.assertEqual((self.state.row('u')['error'], http.imports), ('gmail_search_conflict', 0))
+        with self.assertRaisesRegex(core.BridgeError, 'message_import_unresolved'):
+            cli.ignore_message(self.cfg, core.digest(b'u')[:16])
+        del http.messages['prior']
+        entry, = cli.requeue_blocked(self.cfg)['messages']
+        cli.requeue_blocked(self.cfg, entry['ref'], entry['token'], apply=True)
+        self.sync(items, self.now+120)
+        self.assertEqual((self.state.row('u')['status'], http.imports), ('imported', 1))
+
+    def test_round5_attempted_short_prepared_is_blocked_with_both_copies_retained(self):
+        http = self.http()
+        raw = mail()
+        http.failures['messages.import'] = [429]
+        self.sync({'u': raw}, self.now)
+        stored = self.state.spool('u').read_bytes()
+        self.state.update('u', size=len(raw)+12, prepared_size=None)
+        self.sync({'u': raw+b'tail in POP\n'}, self.now+120)
+        self.assertEqual(self.state.row('u')['status'], 'blocked')
+        self.assertEqual((http.imports, self.state.spool('u').read_bytes()), (0, stored))
+        self.assertTrue(cli.ignore_message(self.cfg, core.digest(b'u')[:16])['ignored'])
+
+    def test_round5_rollback_receipt_survives_cleanup_and_rechecks_full_capa(self):
+        items = {str(n): mail(f'item{n}@example.org') for n in range(3)}
+        core.sync(self.cfg, self.state, self.gmail, Source(items), self.now)
+        with self.state.db:
+            self.state.db.execute('UPDATE messages SET delivered_at=?', (self.now-31*86400,))
+        backup = self.cfg.state/'backup'
+        backup.mkdir()
+        with sqlite3.connect(backup/'state.sqlite3') as db:
+            self.state.db.backup(db)  # schema also used by a rolled-back legacy collector
+        flag = ('--legacy-state-dir', str(backup), '--record')
+        caps = [b'UIDL', b'LOGIN-DELAY 10', b'TOP', b'SASL LOGIN PLAIN']
+        (backup/'collector-revision').write_text('0'*40)
+        self.assertEqual(self.rollback(caps, items, *flag), 1)
+        (backup/'collector-revision').write_text('5c9ccd56aa5dac3c790336f531885178e12f1572\n')
+        self.assertEqual(self.rollback(caps, items, *flag), 0)
+        receipt = self.cfg.state/'rollback-receipt.json'
+        data = json.loads(receipt.read_bytes())
+        self.assertEqual((data['matched'], data['collector_revision'], data['checked_at']),
+                         (3, '5c9ccd56aa5dac3c790336f531885178e12f1572', self.now))
+        self.assertCountEqual(data['capa'], [line.decode() for line in caps])
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.rollback(list(reversed(caps)), {}), 0)
+        self.assertEqual(self.rollback([b'UIDL', b'LOGIN-DELAY 20', b'TOP', b'SASL LOGIN PLAIN'], {}), 1)
+        self.assertEqual(self.rollback([*caps, b'EXPIRE 15'], {}), 1)
+        self.assertEqual(self.rollback([*caps, b'EXPIRE NEVER'], {}), 0)
+        with patch.object(self.cfg, 'pop_account', 'other@example.org'):
+            self.assertEqual(self.rollback(caps, {}), 1)
+
+    def test_round5_readme_describes_once_session_reuse(self):
+        from pathlib import Path
+        repo = Path(__file__).resolve().parents[1]
+        ko = repo/'README.ko.md' if (repo/'README.ko.md').exists() else repo/'README.md'
+        self.assertIn('RETR를 하지 않은', ko.read_text())

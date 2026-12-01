@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -10,7 +9,7 @@ import subprocess
 import time
 
 from .core import (RETAINED_HOLDS, BridgeError, Config, Gmail, PopSource, State, Telegram, atomic_write, digest, lock,
-                   notify, recover, safe_error, sync, verified_spool)
+                   notify, lookup_import, recover, safe_error, sync, verified_spool)
 
 
 def status(cfg):
@@ -142,7 +141,7 @@ def ignore_message(cfg, ref):
                 row = matches[0]
                 if row['status'] != 'blocked':
                     raise BridgeError('message_not_blocked')
-                if row['error'] == 'gmail_search_limit':
+                if row['error'] in ('gmail_search_limit', 'gmail_search_conflict'):
                     raise BridgeError('message_import_unresolved')
                 state.update(row['uid'], status='ignored', next_try=0)
                 return {'ignored': True, 'ref': ref, 'source_present': bool(row['present']),
@@ -157,11 +156,15 @@ def ignore_message(cfg, ref):
             state.close()
 
 
-def requeue_plan(state, row):
+def requeue_plan(state, row, gmail_reviewed=False):
     """Return the action covered by a single, operator-reviewed token."""
+    if gmail_reviewed:
+        if row['attempts'] and (not row['mid'] or ('candidate_id' in row.keys() and row['candidate_id'])):
+            return 'ignored'
+        return None
     if row['status'] == 'importing':
         if ('empty_since' not in row.keys() or row['empty_since'] is None
-                or time.time()-row['empty_since'] < 6*3600 or row['candidate_id']
+                or time.time()-row['empty_since'] < 6*3600
                 or not row['mid'] or not row['marker'] or not row['fingerprint'] or row['attempts'] < 1):
             return None
         try:
@@ -171,7 +174,7 @@ def requeue_plan(state, row):
         return 'prepared'
     if row['attempts'] == 0:
         path = state.spool(row['uid'])
-        verified = bool(row['sha'] and row['mid'] and row['fingerprint'] and path.is_file()
+        verified = bool(row['sha'] and row['marker'] and row['fingerprint'] and path.is_file()
                         and digest(path.read_bytes()) == row['sha'])
         return 'prepared' if verified else None
     return 'importing' if row['marker'] and row['fingerprint'] else None
@@ -188,10 +191,11 @@ def requeue_token(state, row, action):
     return digest(json.dumps(['requeue', state.get('identity'), row['uid'], row['status'], row['error'],
                               row['attempts'], row['sha'], row['mid'], row['marker'], row['fingerprint'],
                               row['empty_since'] if 'empty_since' in row.keys() else None,
+                              row['candidate_id'] if 'candidate_id' in row.keys() else None,
                               action, requeue_generation(state, row['uid'])], separators=(',', ':')).encode())
 
 
-def requeue_blocked(cfg, ref=None, token=None, apply=False):
+def requeue_blocked(cfg, ref=None, token=None, apply=False, *, gmail_reviewed=False):
     """Preview offline. Apply one exact token under the collection lock."""
     if ref is not None and (len(ref) != 16 or any(c not in '0123456789abcdef' for c in ref)):
         raise BridgeError('invalid_message_ref')
@@ -203,7 +207,7 @@ def requeue_blocked(cfg, ref=None, token=None, apply=False):
 
     def inspect(state):
         rows = [r for r in state.db.execute(
-                    "SELECT * FROM messages WHERE (status='blocked' AND error='gmail_search_limit') OR status='importing'")
+                    "SELECT * FROM messages WHERE (status='blocked' AND error IN ('gmail_search_limit','gmail_search_conflict')) OR status='importing'")
                 if ref is None or digest(r['uid'].encode())[:16] == ref]
         if ref is not None and not rows:
             raise BridgeError('requeue_candidate_not_found')
@@ -218,7 +222,7 @@ def requeue_blocked(cfg, ref=None, token=None, apply=False):
             state.db.execute('BEGIN')
             messages = []
             for r in inspect(state):
-                action = requeue_plan(state, r)
+                action = requeue_plan(state, r, gmail_reviewed)
                 messages.append({'ref': digest(r['uid'].encode())[:16], 'attempts': r['attempts'],
                                  'action': action or 'not_eligible',
                                  'token': requeue_token(state, r, action) if action else None})
@@ -227,23 +231,26 @@ def requeue_blocked(cfg, ref=None, token=None, apply=False):
             with lock(cfg.state/'sync.lock'):
                 state = State(cfg)
                 row = inspect(state)[0]
-                action = requeue_plan(state, row)
+                action = requeue_plan(state, row, gmail_reviewed)
                 if action is None:
                     raise BridgeError('requeue_not_eligible')
                 if token != requeue_token(state, row, action):
                     raise BridgeError('requeue_exception_changed')
-                if row['status'] == 'importing':
+                if action == 'prepared' and row['status'] == 'importing':
                     gmail = Gmail(cfg)
                     gmail.verify_account()
-                    _, _, empty = gmail.find_match(row, None, with_empty=True)
-                    if not empty:
+                    try:
+                        if not lookup_import(gmail, row, None)[2]:
+                            raise BridgeError('requeue_mailbox_not_empty')
+                    except BridgeError:
                         state.update(row['uid'], empty_since=None)
-                        raise BridgeError('requeue_mailbox_not_empty')
+                        raise
                 with state.db:
                     state.db.execute('INSERT INTO requeue_history VALUES(?,?,?,?,?,?,?)',
                                      (token, row['uid'], row['status'], row['error'], row['attempts'], action, time.time()))
-                    state.db.execute("UPDATE messages SET status=?, error=NULL, empty_since=NULL, next_try=0 WHERE uid=?",
-                                     (action, row['uid']))
+                    error = row['error'] if action == 'ignored' else None
+                    state.db.execute("UPDATE messages SET status=?, error=?, empty_since=NULL, next_try=0 WHERE uid=?",
+                                     (action, error, row['uid']))
                 return {'requeued': True, 'ref': ref, 'status': action,
                         'resend_allowed': action == 'prepared'}
         except BridgeError as exc:
@@ -358,12 +365,14 @@ def main():
     run.add_argument('--notify', action='store_true', help='Send an immediate operator summary')
     sub.add_parser('status', help='Local status only; no network access')
     rollback = sub.add_parser('rollback-check', help='Check authenticated POP retention before restoring a legacy client')
+    rollback.add_argument('--record', action='store_true', help='Save successful pre-cutover evidence in the active state directory')
     rollback.add_argument('--legacy-state-dir', type=Path, help='Frozen state directory from the RETR/QUIT revision')
     sub.add_parser('health', help='Read-only state and user-timer checks for monitoring')
     ignoring = sub.add_parser('ignore', help='Acknowledge one reviewed blocked message; keep source and spool')
     ignoring.add_argument('ref', help='16-character opaque ref from status output')
     requeue = sub.add_parser('requeue', help='Review a search-limit block or a persistently empty Message-ID search')
     requeue.add_argument('ref', nargs='?', help='16-character opaque ref from preview')
+    requeue.add_argument('--gmail-reviewed', action='store_true', help='Confirm manual Gmail review and retain an unresolved source as ignored')
     requeue.add_argument('--token', help='Exact requeue token from preview')
     requeue.add_argument('--apply', action='store_true', help='Requeue this one reviewed item')
     sub.add_parser('watchdog', help='Independent stale-run check and Telegram alert')
@@ -408,14 +417,14 @@ def main():
             print(json.dumps(ignore_message(cfg, args.ref)))
             return 0
         if args.command == 'requeue':
-            print(json.dumps(requeue_blocked(cfg, args.ref, args.token, args.apply)))
+            print(json.dumps(requeue_blocked(cfg, args.ref, args.token, args.apply, gmail_reviewed=args.gmail_reviewed)))
             return 0
         if args.command == 'watchdog':
             return watchdog(cfg)
         if args.command == 'rollback-check':
             source = PopSource(cfg)
             try:
-                evidence = source.check_legacy_rollback(replace(cfg, state_dir=args.legacy_state_dir or cfg.state))
+                evidence = source.check_legacy_rollback(cfg, args.legacy_state_dir, record=args.record)
                 print(json.dumps({'legacy_pop_retention': 'verified', **evidence}))
             finally:
                 source.close()

@@ -28,8 +28,8 @@ support guarantee.
 The Gmail import call has no documented idempotency key, so a lost response could otherwise lead to
 a duplicate or a missing message. The tool is built around that problem:
 
-- The message is written to a private local spool, and the intent to import is recorded in SQLite,
-  before any Gmail call.
+- The bridge writes the message to a private spool before searching Gmail. A zero-result search
+  permits it to commit its import intent in SQLite and then POST the message.
 - After a timeout, a 5xx or a lost response, it does not resend. It first looks for the message in
   Gmail by `Message-ID`, the trace header and a body/header fingerprint.
 - An explicit rejection (400, 401, 403, 404, 413, 429) is retried with backoff or marked `blocked`.
@@ -137,7 +137,7 @@ the first listing, so changing the value afterwards does not re-import older mai
 | `status` | Local state as JSON. No network access. |
 | `health` | Read-only verdict for monitoring. Exit code 0 when healthy, 1 otherwise. |
 | `ignore <ref>` | Acknowledge one reviewed `blocked` message. Source mail and spool are kept. |
-| `requeue [<ref> --token T --apply]` | Preview and apply one reviewed recovery token for a search-limit block or persistently empty Message-ID search. |
+| `requeue [<ref>] [--gmail-reviewed] [--token T --apply]` | Preview and apply a token for one reviewed message. |
 | `watchdog` | Independent stale-run check that alerts through Telegram. |
 | `cleanup [--apply]` | Preview source-deletion candidates. `--apply` deletes them. |
 
@@ -150,23 +150,27 @@ mid-upload can leave an import in the `importing` state, so let it finish first.
 
 ### Operator recovery
 
-A message is `blocked` with error `gmail_search_limit` when the Gmail search for an earlier copy
-returns more than one page of results. Running out of the per-run Gmail time budget does not block
-mail; the search is simply retried on the next run. After checking in Gmail whether the message
-arrived, requeue it one item at a time:
+A search that exceeds one page can leave a message `blocked` with `gmail_search_limit`. A positive result with no identifiable copy leaves an unsent message `blocked` with `gmail_search_conflict`. Both search blocks require the token-based recovery command. After checking the destination Gmail account, preview and apply the token for one message.
 
 ```bash
-python3 -m email2gmail.cli requeue                                  # read-only preview
+python3 -m email2gmail.cli requeue
 python3 -m email2gmail.cli requeue <ref> --token <token> --apply
 ```
 
-For a search-limit block, a hash-verified unsent spool can return to `prepared`. With previous import attempts, the token resumes reconciliation as `importing`. The preview shows each ref, proposed action and token.
+For a search block, an unsent spool with its trace data and matching hash can return to `prepared`. With prior attempts, the action resumes the search in `importing`. Before every POST the search must return exactly zero results. A matching first trace header and fingerprint recover an `imported` copy. A verified identical foreign copy becomes `existing`. Ambiguous hits retain the POP original and spool. When a Message-ID cannot be searched exactly, the bridge checks up to 25 messages in its destination label. A nonempty label can therefore hold a first import.
 
-For a suspected unlanded import, independently check the intended Gmail account, including Spam and Trash. An `importing` row can return to `prepared` after an exact Message-ID search returned zero at least six hours ago, with a verified spool and no returned candidate ID. Apply checks the account, token and a fresh zero-result search under the sync lock. Each approval enters immutable `requeue_history`. The next poll searches again before POST. A search index can lag, so approve only after independently establishing that the copy did not arrive.
+For a suspected missing delivery, independently check the intended account, including Spam and Trash. A verified spool becomes eligible for an operator resend token after six hours of empty exact Message-ID searches. Any saved response ID must also return 404. Apply checks the account, token, saved ID and exact search again under the sync lock. The next poll checks the ID and the search again before sending. Approvals are recorded in immutable `requeue_history`.
 
-A successful import response saves the candidate ID before the first raw GET. Recovery checks that ID first, then verifies the outer tracking header, fingerprint and ownership. When new downloads are due, they receive at least half of the Gmail time remaining after account and label verification.
+For an attempted message without a searchable ID, or with an unresolved Gmail response ID, check the mailbox yourself. To close the incident and retain the original and spool, confirm that the preview offers `ignored` and apply its token.
 
-After three LIST/RETR length mismatches, collection marks that UID `blocked` with `pop_size_mismatch`. Operators can review it and use `ignore <ref>`. For a short legacy spool with zero send attempts, collection matches the original prefix and marker to a full, LIST-sized RETR for the same UID. It retains the partial spool as `*.partial` when replacing the active payload.
+```bash
+python3 -m email2gmail.cli requeue <ref> --gmail-reviewed
+python3 -m email2gmail.cli requeue <ref> --gmail-reviewed --token <token> --apply
+```
+
+A successful import response saves the candidate ID before the first raw GET. Recovery checks that ID first and verifies the first tracking header, fingerprint and exclusive ownership. When new mail is due, recovery generally leaves half of the remaining Gmail time for collection. After 30 minutes the oldest waiting recovery can use the full budget for one poll. The following poll reserves time for new mail.
+
+Three LIST/RETR length mismatches block a UID with `pop_size_mismatch`. A short legacy spool with zero attempts can be recaptured by matching its original prefix and marker to a full LIST-sized RETR. Its partial payload is kept as `*.partial`. A previously attempted short `prepared` spool is blocked and retained. Operators can inspect a size block and use `ignore <ref>`.
 
 
 ## Message states
@@ -179,7 +183,7 @@ After three LIST/RETR length mismatches, collection marks that UID `blocked` wit
 | `imported` | Copy confirmed by a Gmail message ID. |
 | `existing` | The same message was already in Gmail, so only the label was added. |
 | `blocked` | Needs a person: too large, UIDL changed or reappeared, removed before download. |
-| `ignored` | Reviewed by the operator and intentionally not imported. Evidence is kept. |
+| `ignored` | Operator closed the incident. The POP original and spool are retained. |
 | `skipped` | Outside the initial range. |
 
 State lives in `state.sqlite3` under `state_dir`. Do not delete it or share it between accounts:
@@ -226,7 +230,7 @@ Normal collection, probes and cleanup previews close the POP connection without 
 POP servers with `EXPIRE 0` may delete messages read with `RETR` when the client sends `QUIT`.
 Cleanup uses `TOP` first for body verification. When a server rejects `TOP` and a message read
 with `RETR` must be held, cleanup drops that session without committing any of its deletions.
-`pop_commit_deferred` counts the deferred deletions. Pending UIDs survive transient failures and batch limits. Each `once` uses at most one POP login. Collection always uses RETR and verifies the LIST size. If cleanup is due after a collection RETR, the next poll opens a fresh session for cleanup. Preview and apply both try full-message TOP and fall back to RETR when TOP is rejected.
+`pop_commit_deferred` counts the deferred deletions. Pending UIDs survive transient failures and batch limits. Each `once` uses at most one POP login. Collection always uses RETR and verifies the LIST size. If cleanup is due after a collection RETR, the next poll opens a fresh session for cleanup. When collection has issued no RETR, `once` can reuse its session for cleanup. Preview and apply both read the source again using full-message TOP and fall back to RETR when TOP is rejected.
 [POP3 EXPIRE](https://www.rfc-editor.org/rfc/rfc2449.html#section-6.7)
 
 ## Limitations

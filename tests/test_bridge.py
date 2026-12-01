@@ -65,13 +65,15 @@ class FakeGmail:
         if self.visible:
             for gid, raw in self.stored.items():
                 if row['marker'] == str(headers(raw).get('X-Email2Gmail-Key', '')):
-                    found = gid, True
-                    break
+                    if fingerprint(raw) == row['fingerprint']:
+                        found = gid, True
+                        break
                 if row['mid'] and message_id(raw) == row['mid'] and fingerprint(raw) == row['fingerprint'] \
                         and found[0] is None:
                     found = gid, False
         if with_empty:
-            empty = bool(row['mid']) and not any(self.visible and message_id(raw) == row['mid'] for raw in self.stored.values())
+            empty = not any(self.visible and (not row['mid'] or message_id(raw) == row['mid'])
+                            for raw in self.stored.values())
             return *found, empty
         return found if with_kind else found[0]
 
@@ -146,8 +148,12 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.state.row('a')['status'], 'imported')
 
     def test_same_message_id_different_content_is_not_dropped(self):
-        self.run_sync({'a': mail(body='first'), 'b': mail(body='second')})
-        self.assertEqual(len(self.gmail.imports), 2)
+        items = {'a': mail(body='first'), 'b': mail(body='second')}
+        self.run_sync(items)
+        self.assertEqual(len(self.gmail.imports), 1)
+        held, = [u for u in items if self.state.row(u)['status'] == 'blocked']
+        self.assertEqual(self.state.row(held)['error'], 'gmail_search_conflict')
+        self.assertTrue(self.state.spool(held).read_bytes().endswith(items[held]))
 
     def test_existing_gmail_is_labeled_without_reimport(self):
         raw = mail()
@@ -337,7 +343,11 @@ class BridgeTests(unittest.TestCase):
         variants = {str(i): (f'{header}: value{i}@example.com\r\n'.encode()+raw)
                     for i, header in enumerate(['Reply-To', 'References', 'In-Reply-To'])}
         self.run_sync(variants)
-        self.assertEqual(len(self.gmail.imports), 3)
+        self.assertEqual(len({self.state.row(u)['fingerprint'] for u in variants}), 3)
+        self.assertEqual(len(self.gmail.imports), 1)
+        held = [u for u in variants if self.state.row(u)['status'] == 'blocked']
+        self.assertEqual(len(held), 2)
+        self.assertTrue(all(self.state.spool(u).read_bytes().endswith(variants[u]) for u in held))
 
     def test_poisoned_download_rotates_behind_unattempted_mail(self):
         source = Source({'good': mail(), 'bad': mail('bad@example.com')})
@@ -372,11 +382,13 @@ class BridgeTests(unittest.TestCase):
             sync(self.cfg, self.state, self.gmail, BrokenSource(), self.now+121)
         self.assertEqual(self.state.row('a')['status'], 'imported')
 
-    def test_invalid_message_id_first_attempt_skips_remote_search(self):
+    def test_invalid_message_id_first_attempt_checks_the_destination_label(self):
         g = Gmail(self.cfg)
-        with patch.object(g, 'call') as call:
-            self.assertIsNone(g.find_match({'mid': None, 'attempts': 0}, 'CompanyLabel'))
-        call.assert_not_called()
+        with patch.object(g, 'call', return_value={'messages': []}) as call:
+            match = g.find_match({'mid': None, 'attempts': 0}, 'CompanyLabel', with_empty=True)
+        self.assertEqual(match, (None, False, True))
+        call.assert_called_once_with(['messages'], 'list',
+                                     {'maxResults': 25, 'includeSpamTrash': True, 'labelIds': ['CompanyLabel']})
 
     def test_invalid_id_recovery_is_metadata_only_and_bounded(self):
         g = Gmail(self.cfg)

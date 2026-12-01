@@ -86,18 +86,25 @@ systemctl --user stop email2gmail.timer email2gmail-watchdog.timer
 
 타이머를 꺼도 이미 실행 중인 수집은 종료될 때까지 이어집니다. 서비스 강제 중단은 업로드 결과가 미확정인 상태를 만들 수 있으므로 정상 완료 후 중지하는 편이 좋습니다.
 
-`status`에서 `blocked`로 표시된 메일을 운영자가 별도로 확인해 불필요한 메일로 판단했다면 `ignore`에 16자리 `ref`를 지정합니다. `blocked`는 원래 자동 재시도되지 않으며, 이 명령은 운영자 판단을 `ignored` 종료 상태로 기록해 해당 항목을 활성 오류 경고에서 제외합니다. 기존 오류 코드와 `ref`, 원본 서버의 메일, 로컬 spool은 감사·복구용으로 보존하며 Gmail 전송이나 외부 알림도 수행하지 않습니다. 전송 결과 재확인이 끝나지 않은 `gmail_search_limit`, `blocked`가 아닌 항목, 존재하지 않거나 잘못된 `ref`, 동시에 실행 중인 수집은 변경하지 않습니다.
+`status`에서 `blocked`로 표시된 메일을 운영자가 별도로 확인해 불필요한 메일로 판단했다면 `ignore`에 16자리 `ref`를 지정합니다. `blocked`는 원래 자동 재시도되지 않으며, 이 명령은 운영자 판단을 `ignored` 종료 상태로 기록해 해당 항목을 활성 오류 경고에서 제외합니다. 기존 오류 코드와 `ref`, 원본 서버의 메일, 로컬 spool은 감사·복구용으로 보존하며 Gmail 전송이나 외부 알림도 수행하지 않습니다. 전송 결과 재확인이 끝나지 않은 `gmail_search_limit`·`gmail_search_conflict`, `blocked`가 아닌 항목, 존재하지 않거나 잘못된 `ref`, 동시에 실행 중인 수집은 변경하지 않습니다.
 
-`gmail_search_limit`로 `blocked`된 메일은 운영자가 Gmail 실제 수신 여부를 확인한 뒤 `requeue`로 한 건씩 다시 처리할 수 있습니다. 먼저 읽기 전용 preview에서 건별 `ref`, 제안 동작과 `token`을 확인합니다.
+검색 범위를 넘긴 `gmail_search_limit` 또는 사본을 특정할 수 없는 `gmail_search_conflict`로 보류된 메일은 운영자가 Gmail 실제 수신 여부를 확인한 뒤 `requeue`로 한 건씩 다시 처리할 수 있습니다. 먼저 읽기 전용 preview에서 건별 `ref`, 제안 동작과 `token`을 확인합니다.
 
 ```bash
 python3 -m email2gmail.cli requeue
 python3 -m email2gmail.cli requeue <ref> --token <token> --apply
 ```
 
-검색 한도 초과로 막힌 항목은 전송 0회이고 spool 해시가 일치하면 `prepared`로, 전송 이력이 있고 marker·fingerprint가 있으면 `importing`으로 돌아갑니다. 후자는 Gmail 조회만 재개합니다.
+검색으로 보류된 항목은 전송 0회이고 spool 해시·추적 정보가 확인되면 `prepared`로, 전송 이력이 있고 marker·fingerprint가 있으면 `importing`으로 돌아갑니다. 후자는 Gmail 조회만 재개합니다.
 
-미도달이 의심되는 `importing`은 운영자가 대상 계정의 전체 메일·스팸·휴지통에서 실제 수신 여부를 확인합니다. 응답 ID가 없고 정확한 Message-ID 검색이 처음 0건이 된 뒤 6시간이 지났으며 spool 해시가 일치하면 preview에 `prepared` 토큰이 표시됩니다. 적용 시 수집 lock 안에서 토큰과 계정을 확인하고 스팸·휴지통을 포함한 검색이 다시 0건이어야 합니다. 적용은 변경 불가 `requeue_history`에 남으며, 다음 수집이 POST 직전에 다시 검색합니다. 검색 지연과 실제 미도달은 검색 결과만으로 구별하기 어려우므로 수신 여부를 독립적으로 확인할 수 있는 건만 승인합니다.
+미도달이 의심되면 운영자가 대상 Gmail 계정의 전체 메일·스팸·휴지통에서 수신 여부를 확인합니다. `importing`에서 정확한 Message-ID 검색이 0건이고, 저장된 응답 ID가 있으면 직접 조회도 404인 상태가 6시간 이어져야 재전송 토큰이 나옵니다. 적용 시 수집 lock 안에서 계정·토큰·spool을 검증하고 같은 조회를 다시 합니다. 다음 수집도 응답 ID를 먼저 조회합니다. POST 직전 검색이 정확히 0건이어야 전송합니다. 첫 추적 헤더와 fingerprint가 맞으면 자기 사본을 `imported`로 복구합니다. 다른 사본의 내용까지 일치하면 `existing`, 양성 결과의 정체가 불분명하면 보류합니다.
+
+정확 검색이 불가능한 `mid=NULL`이거나 저장된 응답 ID의 사본을 확인할 수 없는 전송 건은 운영자가 Gmail을 직접 확인한 후 다음 명령으로 추적을 종료할 수 있습니다. preview의 동작이 `ignored`인지 확인합니다. 원본과 spool은 보존되며 승인 내용은 `requeue_history`에 남습니다.
+
+```bash
+python3 -m email2gmail.cli requeue <ref> --gmail-reviewed
+python3 -m email2gmail.cli requeue <ref> --gmail-reviewed --token <token> --apply
+```
 
 ### 모니터링 연동
 
@@ -118,14 +125,14 @@ SQLite 상태는 `state_dir`(기본 `~/.local/state/email2gmail/runtime`)의 `st
 - `prepared`: 로컬 보존 완료, 전송 대기 또는 명시적으로 거절된 요청의 재시도
 - `importing`: 요청을 보낸 뒤 성공 여부가 미확정. 재시작 시에도 Gmail에서 먼저 확인
 - `blocked`: 큰 메일, UIDL 변경/재등장, 다운로드 전 원본 삭제 등 수동 확인이 필요한 항목
-- `ignored`: 운영자가 확인해 가져오지 않기로 한 메일. 원본과 로컬 spool은 보존하며 활성 오류 경고에서 제외
+- `ignored`: 운영자가 확인 후 처리를 종료한 메일. 원본과 로컬 spool을 보존하며 해당 오류를 활성 경고에서 제외
 - `skipped`: 초기 범위 밖
 
 Gmail import에는 문서화된 idempotency key가 없습니다. 응답 유실·timeout·5xx에서는 자동 재전송을 보류하고 Message-ID 검색, 추적 헤더와 본문/헤더 fingerprint로 확인합니다. 검색 결과가 없어도 실패로 단정하지 않습니다. 오래 남은 `importing`은 관리자 확인이 필요하며 프로그램은 다른 메일을 계속 처리합니다. DB를 지우거나 상태를 수동 초기화하면 중복 위험이 생깁니다.
 
-성공 응답의 Gmail ID는 원문 조회 전에 `importing` 행에 후보로 기록합니다. 다음 실행은 그 ID를 먼저 조회하고, 첫 추적 헤더·fingerprint와 단독 소유를 확인해야 `imported`로 확정합니다. 받을 새 메일이 있으면 계정·라벨 확인 후 남은 Gmail 시간 예산의 절반을 신규 수집에 남깁니다.
+성공 응답의 Gmail ID는 원문 조회 전에 `importing` 행에 후보로 기록합니다. 다음 실행은 그 ID를 먼저 조회하고, 첫 추적 헤더·fingerprint와 단독 소유를 확인해야 `imported`로 확정합니다. 신규 수집에는 보통 남은 Gmail 시간의 절반을 남깁니다. 30분 이상 기다린 복구 건 중 가장 오래된 한 건은 한 회차의 전체 예산을 먼저 쓰고, 다음 회차는 신규 수집 몫을 확보합니다.
 
-수집한 바이트 수가 LIST와 세 번 어긋나면 `blocked`와 `pop_size_mismatch`를 기록합니다. 해당 원본을 확인한 운영자는 `ignore <ref>`를 쓸 수 있습니다. 전송 0회인 구버전의 짧은 spool은 동일 UID의 전체 RETR 길이와 기존 원문의 접두 바이트·marker를 확인해 복구하고, 이전 spool은 `*.partial`로 보존합니다.
+수집한 바이트 수가 LIST와 세 번 어긋나면 `blocked`와 `pop_size_mismatch`를 기록합니다. 해당 원본을 확인한 운영자는 `ignore <ref>`를 쓸 수 있습니다. 전송 0회인 구버전의 짧은 spool은 동일 UID의 전체 RETR 길이와 기존 원문의 접두 바이트·marker를 확인해 복구하고, 이전 spool은 `*.partial`로 보존합니다. 전송을 시도한 구버전의 짧은 `prepared` spool은 그대로 두고 `blocked`로 표시하므로 운영자가 원본을 확인하고 `ignore`할 수 있습니다.
 
 Gmail import 요청을 보내기 전 실패로 확인된 경우 `prepared`와 이전 시도 횟수를 복원합니다. `health`의 `invalid_gmail_ids`는 이전에 `imported`로 기록됐지만 Gmail ID가 없거나 잘못된 건수를 나타냅니다. 수집이 이 건들을 검색해 자체 추적 헤더와 fingerprint가 일치한 사본의 ID를 연결합니다.
 
@@ -145,11 +152,11 @@ python3 -m email2gmail.cli cleanup
 
 삭제 intent를 DB에 먼저 기록하고 POP `DELE`를 예약한 뒤 `QUIT`의 성공 응답으로 확정합니다. 중간 실패/중단은 QUIT 없이 연결을 닫습니다. QUIT 응답을 잃으면 성공을 단정하지 않고 다음 새 목록에서 원본 부재를 확인합니다. 같은 UIDL이 같은 크기로 여전히 있으면 삭제가 확정되지 않은 것이므로 그 시도를 기록하고 같은 검증 절차를 다시 거칩니다. 크기가 다르면 UIDL 재사용일 수 있어 삭제 결과 미확정 경보를 유지합니다. Telegram 요약에 서버 정리 누적 건수와 자동 삭제 설정이 표시됩니다.
 
-신규 수집은 항상 `RETR`로 읽고 LIST 크기를 확인합니다. 수집 세션은 QUIT 없이 닫으며, 정리 시각이 겹치면 다음 회차를 정리에 배정합니다. 각 `once`는 POP에 한 번 로그인합니다. 정리 미리보기와 실제 삭제는 모두 새 세션에서 전체 본문 `TOP`을 우선 사용하고 서버가 거절하면 `RETR`로 검증합니다. 미리보기는 QUIT 없이 닫습니다. 실제 삭제에서는 RETR한 모든 메일에 DELE를 예약한 경우에만 QUIT를 보냅니다. 보류 RETR와 함께 연기된 정상 UID는 `pop_commit_deferred`에 표시되고 다음 실행에서 목록·본문·라벨을 다시 확인합니다. 계정·네트워크 오류와 처리 한도를 넘긴 건은 이월 목록에 남습니다. `health`의 `shared_gmail_id_rows`는 같은 Gmail ID를 소유하는 imported 행 수입니다. [POP3 EXPIRE](https://www.rfc-editor.org/rfc/rfc2449.html#section-6.7)
+신규 수집은 항상 `RETR`로 읽고 LIST 크기를 확인합니다. 수집 중 RETR한 세션은 QUIT 없이 닫고 정리가 도래했으면 다음 회차를 정리에 배정합니다. 각 `once`는 POP에 한 번 로그인하며, RETR를 하지 않은 수집 세션을 정리에 이어 쓸 수 있습니다. 미리보기와 실제 삭제 모두 원문을 다시 읽습니다. 전체 본문 `TOP`을 우선 쓰고 서버가 거절하면 `RETR`로 검증합니다. 미리보기는 QUIT 없이 닫습니다. 실제 삭제에서는 RETR한 모든 메일에 DELE를 예약한 경우에만 QUIT를 보냅니다. 보류 RETR와 함께 연기된 정상 UID는 `pop_commit_deferred`에 표시되고 다음 실행에서 목록·본문·라벨을 다시 확인합니다. 계정·네트워크 오류와 처리 한도를 넘긴 건은 이월 목록에 남습니다. `health`의 `shared_gmail_id_rows`는 같은 Gmail ID를 소유하는 imported 행 수입니다. [POP3 EXPIRE](https://www.rfc-editor.org/rfc/rfc2449.html#section-6.7)
 
 Gmail 사본이 영구삭제되어 404가 나면 해당 원본을 보존합니다. 다른 메일은 POP 세션의 확정 조건을 충족할 때 정리합니다. 이 경우 하루 뒤 재확인하며 Telegram에 사본 없음 건수를 표시합니다. 일시 Gmail 오류·스팸/휴지통 보류는 1시간 뒤, 내용 불일치는 하루 뒤 재확인합니다. 헤더 경계가 불명확하면 헤더 일부가 fingerprint 비교에서 빠질 수 있으므로 `header_boundary_ambiguous`로 원본을 보존하고 하루 뒤 재확인합니다. 이 보류는 스팸/휴지통 보류처럼 오류로 보지 않으며 Telegram 요약에 건수를 표시합니다. 보류 메일도 한 번의 최대 점검 건수에 포함하고 스팸·휴지통은 본문을 받기 전에 라벨로 걸러냅니다. 초기 범위 밖 `skipped`와 원래 Gmail에 있던 `existing` 메일은 자동 정리 대상에 포함하지 않습니다.
 
-형식이 비정상인 Message-ID는 첫 전송 전에 Gmail 전체 라벨을 스캔하지 않습니다. 응답 유실 재확인 시에는 최대 25건의 메타데이터에서 추적 헤더를 먼저 확인하며, 범위가 너무 넓으면 `gmail_search_limit`로 보류하고 원본 spool을 유지합니다. Gmail 호출은 실행 객체별 총 4분 예산 안에서 수행하며, 개별 요청 timeout도 남은 예산으로 제한됩니다. 예산이 모자라 확인을 끝내지 못한 메일은 보류하지 않고 `prepared`/`importing` 상태 그대로 다음 실행에서 다시 확인합니다. `gmail_search_limit` 보류 항목은 `status`의 비식별 `ref`를 기준으로 원인과 Gmail 실제 수신 여부를 확인해야 하며, DB 초기화나 무조건 재전송으로 우회하지 않고 `requeue`(운영 명령 참고)로 다시 처리합니다.
+정확 검색할 수 없는 Message-ID는 대상 라벨에서 최대 25건의 메타데이터와 추적 헤더로 자기 사본을 찾습니다. 첫 전송도 라벨 검색이 0건일 때만 진행합니다. 일치하지 않는 결과가 있거나 검색 한도를 넘기면 원본과 spool을 보존합니다. Gmail 호출은 실행 객체별 총 4분 예산 안에서 수행하며, 개별 요청 timeout도 남은 예산으로 제한됩니다. 예산이 모자라 확인을 끝내지 못한 메일은 보류하지 않고 `prepared`/`importing` 상태 그대로 다음 실행에서 다시 확인합니다. `gmail_search_limit` 보류 항목은 `status`의 비식별 `ref`를 기준으로 원인과 Gmail 실제 수신 여부를 확인해야 하며, DB 초기화나 무조건 재전송으로 우회하지 않고 `requeue`(운영 명령 참고)로 다시 처리합니다.
 
 watchdog은 상태 DB를 읽기 전용으로 열고 알림을 먼저 보냅니다. DB가 손상되거나 읽을 수 없어도 Telegram으로 오류를 알리며, 알림 간격 기록과 lock은 메일 상태 디스크와 분리된 `/run/user/<uid>/email2gmail-watchdog`에 둡니다. 네트워크·Telegram 자체 장애 또는 호스트 전체 정지는 알림을 전달할 수 없으므로 외부 heartbeat로 확인해야 합니다.
 

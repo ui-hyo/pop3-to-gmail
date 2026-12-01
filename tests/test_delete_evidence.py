@@ -91,7 +91,8 @@ class EvidenceTests(unittest.TestCase):
         core.recover(self.cfg, self.state, self.gmail, self.now+3601)
         self.assertEqual(len(self.gmail.imports), 1)
         self.assertTrue(self.state.spool('u').exists())
-        self.assertEqual(self.state.row('u')['status'], 'prepared')
+        row = self.state.row('u')
+        self.assertEqual((row['status'], row['error']), ('blocked', 'pop_size_mismatch'))
 
     def test_legacy_ambiguous_partial_copy_cannot_release_spool(self):
         raw = mail()

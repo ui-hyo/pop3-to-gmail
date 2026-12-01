@@ -37,6 +37,7 @@ class GmailBudgetTests(unittest.TestCase):
         row = self.state.row('u1')
         self.assertEqual((row['status'], row['attempts'], backend.imports), ('prepared', 0, 0))
         self.assertTrue(self.state.spool('u1').exists())
+        del backend.messages['g0']  # The retried preflight can now establish zero results.
         self.run_cycle(backend, source, 121)
         self.assertEqual(self.state.row('u1')['status'], 'imported')
         self.assertEqual(backend.imports, 1)
