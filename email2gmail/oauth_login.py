@@ -17,13 +17,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .core import (BridgeError, GMAIL_API_ROOT, GOOGLE_TOKEN_URL, _GoogleDeadlineExceeded,
+from .core import (BridgeError, DEFAULT_GMAIL_CREDENTIALS_FILE, GMAIL_API_ROOT, GOOGLE_TOKEN_URL, _GoogleDeadlineExceeded,
                    _gmail_wall_timeout, atomic_write, google_http_open, lock, valid_access_token)
 
 
 AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 SCOPE = 'https://www.googleapis.com/auth/gmail.modify'
-DEFAULT_OUTPUT = '~/.config/email2gmail/gmail-oauth.json'
+DEFAULT_OUTPUT = DEFAULT_GMAIL_CREDENTIALS_FILE
 DEFAULT_CONFIG = '~/.config/email2gmail/config.toml'
 
 

@@ -37,6 +37,8 @@ English: [README.md](README.md)
    ```
 
    새 토큰으로 Gmail 프로필을 확인한 뒤 `~/.config/email2gmail/gmail-oauth.json`에 저장합니다. 설정에 `gmail_account`가 있으면 계정이 일치해야 합니다. 별도 설정 파일은 `--config PATH`로 지정하고, 인증 파일 경로를 바꾸려면 `--output PATH`와 `gmail_credentials_file`에 같은 경로를 지정합니다. 기존 인증 파일을 교체하려면 `--force`가 필요합니다. 로그인 중 목적 계정 또는 인증 파일이 바뀌면 게시를 중단하고 그 파일을 보존합니다. 원격 호스트에서 실행한다면 `--port PORT`를 지정하고 SSH로 해당 루프백 포트를 브라우저가 있는 머신에 전달합니다. [Google Desktop OAuth 설정](https://developers.google.com/identity/protocols/oauth2/native-app)
+
+   이전 판에서 `gmail_credentials_file`을 생략하고 `~/.config/gws/credentials.json` 또는 `~/.config/google-oauth/credentials.json`을 사용했다면, 업그레이드할 때 기존 파일 경로를 설정에 명시하거나 파일을 새 기본 경로 `~/.config/email2gmail/gmail-oauth.json`으로 옮깁니다.
 3. `config.example.toml`을 `~/.config/email2gmail/config.toml`에 복사해 계정, POP3 호스트, Telegram 채팅 ID, Gmail OAuth 파일 경로를 설정합니다. 실제 설정은 저장소 밖에 두고 파일 권한을 600으로 제한합니다.
 4. 설정의 `credentials_file`(기본 `~/.config/email2gmail/secrets.env`)에 아래 세 값을 둡니다. 파일 권한은 600으로 제한합니다.
 

@@ -12,7 +12,7 @@ telegram_file = "~/.config/email2gmail/secrets.env"
 telegram_chat_id = "123456789"
 state_dir = "~/.local/state/email2gmail/runtime"
 # An absolute path is safer under systemd than relying on PATH.
-# OAuth Desktop authorized_user JSON. This path matches the login command. If unset, the bridge uses ~/.config/google-oauth/credentials.json.
+# OAuth Desktop authorized_user JSON. The bridge and login command both default to this path.
 gmail_credentials_file = "~/.config/email2gmail/gmail-oauth.json"
 gmail_label = "Email2Gmail"
 initial_days = 30

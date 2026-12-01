@@ -75,6 +75,7 @@ def read_secrets(path: Path, keys: set[str]) -> dict[str, str]:
 
 POP_USER_KEY = 'EMAIL2GMAIL_POP_USER'
 POP_PASSWORD_KEY = 'EMAIL2GMAIL_POP_PASSWORD'
+DEFAULT_GMAIL_CREDENTIALS_FILE = '~/.config/email2gmail/gmail-oauth.json'
 
 
 @dataclasses.dataclass
@@ -87,7 +88,7 @@ class Config:
     credentials_file: str = '~/.config/email2gmail/secrets.env'
     telegram_file: str = '~/.config/email2gmail/secrets.env'
     state_dir: str = '~/.local/state/email2gmail/runtime'
-    gmail_credentials_file: str = '~/.config/google-oauth/credentials.json'
+    gmail_credentials_file: str = DEFAULT_GMAIL_CREDENTIALS_FILE
     gmail_label: str = 'Email2Gmail'
     initial_days: int = 30  # -1 = all, 0 = only future UIDLs
     max_messages: int = 25

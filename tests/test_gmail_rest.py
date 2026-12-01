@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import urllib.error
 import warnings
 
-from email2gmail import cli, core
+from email2gmail import cli, core, oauth_login
 from email2gmail.cleanup import cleanup
 from email2gmail.core import BridgeError, Config, Gmail, GmailError, fingerprint, prepare, recover, sync
 from gmail_http import GmailHTTPBackend, response
@@ -42,7 +42,8 @@ class GmailRESTTests(unittest.TestCase):
             Config.load(path)
         self.assertEqual(len(emitted), 1)
         self.assertIn('gws_bin is deprecated and ignored', str(emitted[0].message))
-        self.assertEqual(cfg.gmail_credentials_file, '~/.config/google-oauth/credentials.json')
+        self.assertEqual(cfg.gmail_credentials_file, '~/.config/email2gmail/gmail-oauth.json')
+        self.assertEqual(cfg.gmail_credentials_file, oauth_login.DEFAULT_OUTPUT)
         path.write_text(path.read_text().replace('gws_bin = "/missing/retired-tool"',
                                                   'gmail_credentials_file = "~/custom/oauth.json"'))
         self.assertEqual(Config.load(path).gmail_credentials_file, '~/custom/oauth.json')

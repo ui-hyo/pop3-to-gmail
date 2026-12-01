@@ -70,14 +70,15 @@ a duplicate or a missing message. The tool is built around that problem:
 
    The command checks the Gmail profile with the new token before writing
    `~/.config/email2gmail/gmail-oauth.json` and checks `gmail_account` when it is configured.
-   The sample config points `gmail_credentials_file` at that file. If the key is omitted,
-   the bridge reads `~/.config/google-oauth/credentials.json`. Use `--config PATH` for a custom
+   The bridge and the sample config both use that path by default. Use `--config PATH` for a custom
    bridge config. To use a custom credentials location, pass `--output PATH` and set
    `gmail_credentials_file` to the same path. Replacing an existing credentials
    file requires `--force`. If the configured destination or existing file changes during
    login, publishing stops and keeps the current file. On a remote host, run with
    `--port PORT` and forward that loopback
    port through SSH to the browser's machine. [Google Desktop OAuth setup](https://developers.google.com/identity/protocols/oauth2/native-app)
+
+   On upgrade, if you omitted `gmail_credentials_file` and used `~/.config/gws/credentials.json` or `~/.config/google-oauth/credentials.json`, set the key to your current file or move it to `~/.config/email2gmail/gmail-oauth.json`.
 3. Create the config directory, copy the example, fill it in and restrict it:
 
    ```bash
