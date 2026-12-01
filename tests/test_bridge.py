@@ -57,6 +57,7 @@ class FakeGmail:
     def verify_account(self): pass
     def label(self): return 'CompanyLabel'
     def add_label(self, gid, label): self.labels.append((gid, label))
+    def raw(self, gid): return self.stored[gid]
 
     def find_match(self, row, label, with_kind=False):
         # Same preference as Gmail.find_match: this row's own marker copy first.

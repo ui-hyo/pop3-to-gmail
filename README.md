@@ -34,7 +34,7 @@ a duplicate or a missing message. The tool is built around that problem:
   Gmail by `Message-ID`, the trace header and a body/header fingerprint.
 - An explicit rejection (400, 401, 403, 404, 413, 429) is retried with backoff or marked `blocked`.
 - A failure proven to have sent zero import bytes leaves the message `prepared` and preserves its
-  prior attempt count. `health` counts legacy imported rows with missing or invalid Gmail IDs.
+  prior attempt count. `health` counts imported rows with invalid IDs and rows sharing an owned ID (`shared_gmail_id_rows`).
   Recovery searches for the copy with the row's own trace marker and matching fingerprint.
 - Source and destination accounts are pinned in the state database. A different account pair is
   refused.
@@ -202,15 +202,16 @@ The watchdog and Telegram cannot report a host that is down. Use an external hea
 
 `source_cleanup_enabled = false` is the default. `cleanup` without `--apply` counts
 candidates after a final UIDL and Gmail label check. With `source_cleanup_enabled = true`, the tool checks once an hour
-(`cleanup_interval_seconds`) and deletes source mail that satisfies every one of these conditions:
+(`cleanup_interval_seconds`). Deleting a source message requires all of the following.
 
-- the import succeeded and its Gmail ID is recorded;
-- `source_retention_days` have passed since the copy succeeded (`0` means right after verification);
-- the POP UIDL still maps to the same message in the same session;
-- the current source message, the Gmail copy and the recorded fingerprint all match, and the trace
-  header is present;
-- the Gmail copy is not in Spam or Trash, because Gmail can expire those folders.
-- both copies have an unambiguous header block: no header line the parser would reject and no
+- The import succeeded and its Gmail ID is recorded.
+- `source_retention_days` have passed since the copy succeeded (`0` means right after verification).
+- LIST and UIDL have unique message numbers and cover the same number set. Each UIDL is unique.
+- The UIDL still maps to the same message. Its dot-unstuffed bytes with CRLF match its LIST size.
+- The current source, Gmail copy and recorded fingerprint match. The first top-level
+  `X-Email2Gmail-Key` matches this UID, and the Gmail ID has one imported owner.
+- The Gmail copy is outside Spam and Trash, where Gmail can expire messages.
+- Both copies have an unambiguous header block: no header line the parser would reject and no
   lone CR or other control bytes before the first blank line. Otherwise part of the headers could
   escape the fingerprint, so the source is kept as `header_boundary_ambiguous` and rechecked daily.
   Like a Spam/Trash hold, this does not make `health` unhealthy; the Telegram summary shows the
@@ -227,7 +228,10 @@ Normal collection, probes and cleanup previews close the POP connection without 
 POP servers with `EXPIRE 0` may delete messages read with `RETR` when the client sends `QUIT`.
 Cleanup uses `TOP` first for body verification. When a server rejects `TOP` and a message read
 with `RETR` must be held, cleanup drops that session without committing any of its deletions.
-`pop_commit_deferred` counts the deferred deletions.
+`pop_commit_deferred` counts the deferred deletions. The next run checks only those UIDs in a fresh
+session, including their current bodies and final labels. Each `once` uses at most one POP login.
+When cleanup is due, collection also tries full-message TOP and verifies the LIST size. If it uses RETR, the next poll scans the listing and runs cleanup,
+leaving new downloads for the following collection poll.
 [POP3 EXPIRE](https://www.rfc-editor.org/rfc/rfc2449.html#section-6.7)
 
 ## Limitations

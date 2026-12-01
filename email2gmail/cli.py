@@ -23,6 +23,7 @@ def status(cfg):
         last = state.get('last_scan_ok')
         return {'gmail_account': cfg.gmail_account, 'counts': state.counts(),
                 'invalid_gmail_ids': state.invalid_import_id_count(),
+                'shared_gmail_id_rows': state.shared_import_id_rows(),
                 'source_count': state.get('source_count'), 'last_scan_ok': last,
                 'scan_age_seconds': round(time.time()-last) if last else None,
                 'last_error': state.get('last_error'), 'message_errors': errors,
@@ -67,6 +68,9 @@ def health(cfg):
         invalid_ids = state.invalid_import_id_count()
         if invalid_ids:
             queue_issues.append(f'invalid_gmail_ids={invalid_ids}')
+        shared = state.shared_import_id_rows()
+        if shared:
+            queue_issues.append(f'shared_gmail_id_rows={shared}')
         errors = state.unresolved_count()
         if errors:
             queue_issues.append(f'message_errors={errors}')
@@ -253,7 +257,25 @@ def once(cfg, max_messages=None, force_notice=False):
                 gmail = Gmail(cfg)
                 label = recover(cfg, state, gmail, time.time(), max_messages)
                 source = PopSource(cfg)
-                sync(cfg, state, gmail, source, time.time(), max_messages, label=label)
+                # A RETR used for collection must never be committed by cleanup.
+                # Reserve the next timer tick when both jobs need POP bodies.
+                reserved = cfg.source_cleanup_enabled and (state.get('cleanup_scan_only') or state.get('cleanup_retry_uids'))
+                cleanup_due = cfg.source_cleanup_enabled and (reserved or
+                    time.time()-state.get('last_cleanup_attempt', 0) >= cfg.cleanup_interval_seconds)
+                must_close = sync(cfg, state, gmail, source, time.time(), max_messages, label=label,
+                                  scan_only=bool(reserved), cleanup_due=bool(cleanup_due))
+                if cleanup_due:
+                    if must_close:
+                        state.set('cleanup_scan_only', True)
+                    else:
+                        from .cleanup import cleanup
+                        state.set_many({'last_cleanup_attempt': time.time(), 'cleanup_scan_only': False})
+                        clean_source, source = source, None  # cleanup owns the connection through close/QUIT
+                        try:
+                            result = cleanup(cfg, state, apply=True, source=clean_source)
+                            state.set_many({'last_cleanup_result': result, 'cleanup_error': None})
+                        except Exception as exc:
+                            state.set('cleanup_error', safe_error(exc))
             except Exception as exc:
                 state.set('last_error', safe_error(exc))
             finally:
@@ -261,23 +283,13 @@ def once(cfg, max_messages=None, force_notice=False):
                     source.close()
             if not cfg.source_cleanup_enabled:
                 state.set('cleanup_error', None)
-            if (cfg.source_cleanup_enabled and not state.get('last_error')
-                    and time.time()-state.get('last_cleanup_attempt', 0) >= cfg.cleanup_interval_seconds):
-                from .cleanup import cleanup
-                state.set('last_cleanup_attempt', time.time())
-                try:
-                    result = cleanup(cfg, state, apply=True)
-                    state.set('last_cleanup_result', result)
-                    state.set('cleanup_error', None)
-                except Exception as exc:
-                    state.set('cleanup_error', safe_error(exc))
             try:
                 notify(cfg, state, Telegram(cfg), time.time(), force_notice)
             except Exception as exc:
                 state.set('telegram_error', safe_error(exc))
             print(json.dumps(status(cfg), ensure_ascii=False))
             unresolved = state.unresolved_count()
-            return 1 if (state.get('last_error') or unresolved or state.invalid_import_id_count()
+            return 1 if (state.get('last_error') or unresolved or state.invalid_import_id_count() or state.shared_import_id_rows()
                          or state.get('telegram_error') or state.get('cleanup_error')) else 0
     finally:
         if state:
@@ -331,6 +343,7 @@ def main():
     run.add_argument('--max-messages', type=int)
     run.add_argument('--notify', action='store_true', help='Send an immediate operator summary')
     sub.add_parser('status', help='Local status only; no network access')
+    sub.add_parser('rollback-check', help='Check authenticated POP retention before restoring a legacy client')
     sub.add_parser('health', help='Read-only state and user-timer checks for monitoring')
     ignoring = sub.add_parser('ignore', help='Acknowledge one reviewed blocked message; keep source and spool')
     ignoring.add_argument('ref', help='16-character opaque ref from status output')
@@ -385,6 +398,14 @@ def main():
             return 0
         if args.command == 'watchdog':
             return watchdog(cfg)
+        if args.command == 'rollback-check':
+            source = PopSource(cfg)
+            try:
+                source.check_legacy_rollback()
+                print(json.dumps({'legacy_pop_retention': 'verified'}))
+            finally:
+                source.close()
+            return 0
         if args.command == 'probe':
             Gmail(cfg).verify_account()
             source = PopSource(cfg)

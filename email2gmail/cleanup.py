@@ -4,8 +4,7 @@ from __future__ import annotations
 import contextlib
 import time
 
-from .core import (BridgeError, Gmail, GmailError, PopSource, State, fingerprint, header_boundary_ambiguous, headers,
-                   prepare, safe_error)
+from .core import BridgeError, Gmail, GmailError, PopSource, State, deletion_evidence_issue
 
 
 def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None):
@@ -18,12 +17,17 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
     A lost QUIT reply stays pending and is reconciled from a fresh complete listing.
     """
     now = time.time() if now is None else now
-    gmail = gmail or Gmail(cfg)
-    gmail.verify_account()
-    source = source or PopSource(cfg)
     finished = False
     staging = False
     try:
+        # Only a scheduling hint survives a rolled-back transaction. POP numbers,
+        # sizes, bodies, account, ledger ownership and labels are all rechecked.
+        retry_uids = set(state.get('cleanup_retry_uids', [])) if apply else set()
+        if retry_uids:
+            state.set('cleanup_retry_uids', [])
+        gmail = gmail or Gmail(cfg)
+        gmail.verify_account()
+        source = source or PopSource(cfg)
         listing = source.listing()
         available = {uid: (n, size) for n, uid, size in listing}
         retrieved = set()
@@ -41,6 +45,8 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
                   'absent': 0, 'deleted': 0, 'pending_commit': 0, 'gmail_missing': 0,
                   'gmail_unavailable': 0, 'deferred': 0, 'pop_commit_deferred': 0, 'checked': 0,
                   'pending_resolved': 0, 'pending_unresolved': 0, 'held_header_ambiguous': 0}
+        result['held_source_issue'] = 0
+
         def hold(uid, issue, delay=3600):
             if apply:
                 state.update(uid, cleanup_issue=issue, cleanup_next_try=now+delay)
@@ -55,6 +61,8 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
         rows = state.db.execute("SELECT * FROM messages WHERE status='imported' AND gmail_id IS NOT NULL ORDER BY cleanup_next_try, rowid").fetchall()
         for row in rows:
             uid = row['uid']
+            if retry_uids and uid not in retry_uids:
+                continue
             if row['cleanup_state'] == 'pending' and uid in available:
                 # Same UIDL and size in a new session proves the earlier DELE was not
                 # committed.  A size change or source incident may be UIDL reuse after
@@ -64,10 +72,16 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
                     result['pending_resolved'] += 1
                 else:
                     result['pending_unresolved'] += 1
+            if row['source_issue'] is not None:
+                result['held_source_issue'] += 1
+                continue
             if uid not in available:
                 result['absent'] += 1
                 if apply and row['cleanup_state'] == 'pending':
                     state.update(uid, cleanup_state='confirmed_absent', source_deleted_at=now)
+                continue
+            if row['source_deleted_at'] is not None or not row['present']:
+                result['held_source_issue'] += 1
                 continue
             if row['delivered_at'] is None or now-row['delivered_at'] < cfg.source_retention_days*86400:
                 result['too_recent'] += 1
@@ -78,7 +92,7 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
             if result['checked'] >= cfg.max_messages:
                 break
             result['checked'] += 1
-            n, _ = available[uid]
+            n, size = available[uid]
             try:
                 # Cheap metadata check avoids downloading bodies for known spam/trash.
                 if {'SPAM', 'TRASH'} & set(gmail.current_labels(row['gmail_id'])):
@@ -96,18 +110,11 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
             # Check mapping immediately before reading, never rely on a prior session's number.
             if source.uid_at(n) != uid:
                 raise BridgeError('cleanup_uidl_changed')
-            original = read_source(n)
-            if header_boundary_ambiguous(original) or header_boundary_ambiguous(remote):
-                # fingerprint() may not cover every header byte (see header_boundary_ambiguous).
-                result['held_header_ambiguous'] += 1
-                hold(uid, 'header_boundary_ambiguous', 86400)
-                continue
-            payload, _, marker = prepare(original, cfg.identity, uid)
-            expected = fingerprint(payload)
-            marker_ok = marker in [str(v) for v in headers(remote).get_all('X-Email2Gmail-Key', [])]
-            if not marker_ok or expected != row['fingerprint'] or fingerprint(remote) != expected:
-                result['mismatch'] += 1
-                hold(uid, 'fingerprint_mismatch', 86400)
+            issue = deletion_evidence_issue(cfg, state, row, size, read_source(n), remote)
+            if issue:
+                key = 'held_header_ambiguous' if issue == 'header_boundary_ambiguous' else 'mismatch'
+                result[key] += 1
+                hold(uid, issue, 86400)
                 continue
             candidates.append((n, uid))
         result['eligible'] = len(candidates)
@@ -145,6 +152,7 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
                 for previous in staged.values():
                     state.update(previous['uid'], cleanup_state=previous['cleanup_state'],
                                  cleanup_issue=previous['cleanup_issue'])
+                state.set('cleanup_retry_uids', [row['uid'] for row in staged.values()])
                 result['pop_commit_deferred'] = len(staged)
                 result['deferred'] += len(staged)
                 result['eligible'] = 0
@@ -167,6 +175,6 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
         state.set('last_cleanup_ok', now)
         return result
     finally:
-        if not finished:
+        if source is not None and not finished:
             with contextlib.suppress(Exception):
                 source.abort_deletions()

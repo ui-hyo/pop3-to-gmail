@@ -113,8 +113,9 @@ class PopSessionTests(unittest.TestCase):
     def test_normal_sync_closes_pop_without_quit_even_after_failed_import(self):
         src = object.__new__(PopSource)
         src.p = Mock()
-        src.listing = Mock(return_value=[(1, 'test', 200)])
-        src.retrieve = Mock(return_value=mail())
+        raw = mail()
+        src.listing = Mock(return_value=[(1, 'test', len(raw))])
+        src.retrieve = Mock(return_value=raw)
         self.gmail.fail = core.GmailError('gmail_timeout')
         with patch('email2gmail.cli.PopSource', return_value=src), \
              patch('email2gmail.cli.Gmail', return_value=self.gmail), patch('email2gmail.cli.notify'), \

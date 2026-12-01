@@ -1,7 +1,8 @@
 # Email2Gmail project rules
 
 - Read README.md for operating commands and recovery semantics.
-- Source cleanup defaults off. Delete only after explicit user enablement, retention expiry, fresh UIDL/source/Gmail content verification, and exclusion of Gmail SPAM/TRASH. Persist delete intent before DELE; confirm QUIT or reconcile absence. Never QUIT to clean up an interrupted deletion transaction.
+- Source cleanup defaults off. After explicit enablement and retention expiry, require fresh UIDL, matching source and Gmail content, and a final SPAM/TRASH exclusion. Persist intent before DELE. Confirm by QUIT or reconcile pending absence against a complete listing. Abort interrupted transactions and sessions with any unstaged RETR.
+- Accept POP evidence only from matching, unique LIST/UIDL number sets and complete LIST-sized bodies. An imported Gmail ID has one UID owner whose marker is the first top-level X-Email2Gmail-Key. Recheck this evidence when retrying a deferred deletion.
 - Keep credentials/config/runtime mail outside the repository and redact API error bodies/URLs.
 - Pin both source and destination identity. Durable import intent must precede Gmail mutation.
 - Never blindly retry ambiguous Gmail imports; preserve pending payloads and reconcile before declaring success.
