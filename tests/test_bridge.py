@@ -378,7 +378,7 @@ class BridgeTests(unittest.TestCase):
         g = Gmail(self.cfg)
         row = {'mid': None, 'attempts': 1, 'marker': 'expected', 'fingerprint': 'unused'}
         listing = {'messages': [{'id': str(i)} for i in range(25)], 'nextPageToken': 'more'}
-        with patch.object(g, 'call', side_effect=[listing]+[{'payload': {'headers': []}}]*25) as call, \
+        with patch.object(g, 'call', side_effect=[listing]+[{'id': str(i), 'payload': {'headers': []}} for i in range(25)]) as call, \
              patch.object(g, 'raw') as raw:
             with self.assertRaisesRegex(BridgeError, 'gmail_search_limit'):
                 g.find_match(row, 'CompanyLabel')

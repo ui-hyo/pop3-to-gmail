@@ -6,20 +6,25 @@ import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
+import re
 import secrets
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from .core import BridgeError, GOOGLE_TOKEN_URL, atomic_write, google_http_open
+from .core import (BridgeError, GMAIL_API_ROOT, GOOGLE_TOKEN_URL, _GoogleDeadlineExceeded,
+                   _gmail_wall_timeout, atomic_write, google_http_open, valid_access_token)
 
 
 AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 SCOPE = 'https://www.googleapis.com/auth/gmail.modify'
 DEFAULT_OUTPUT = '~/.config/email2gmail/gmail-oauth.json'
+DEFAULT_CONFIG = '~/.config/email2gmail/config.toml'
 
 
 def load_client(path):
@@ -35,6 +40,8 @@ def load_client(path):
 
 def receive_code(client_id, port):
     state = secrets.token_urlsafe(32)
+    start_path = '/login/' + secrets.token_urlsafe(32)
+    started = False
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     callback = {}
@@ -47,14 +54,16 @@ def receive_code(client_id, port):
             pass
 
         def do_GET(self):
+            nonlocal started
             path, _, query = self.path.partition('?')
-            if path == '/login':
+            if not started and path == start_path:
+                started = True
                 self.send_response(302)
                 self.send_header('Location', authorization_url)
                 self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
                 return
-            if path != '/':
+            if not started or path != '/':
                 self.send_error(404)
                 return
             params = urllib.parse.parse_qs(query)
@@ -82,7 +91,8 @@ def receive_code(client_id, port):
             'response_type': 'code', 'access_type': 'offline', 'prompt': 'select_account consent',
             'state': state, 'code_challenge': challenge, 'code_challenge_method': 'S256',
         })
-        print(f'Open {redirect_uri}/login in your browser and authorize the destination Gmail account.', flush=True)
+        print(f'Open {redirect_uri}{start_path} in your browser and authorize the destination Gmail account.',
+              flush=True)
         deadline = time.monotonic()+300
         while 'code' not in callback:
             server.timeout = deadline-time.monotonic()
@@ -94,6 +104,20 @@ def receive_code(client_id, port):
     return callback['code'], redirect_uri, verifier
 
 
+def request_json(req, operation):
+    try:
+        with _gmail_wall_timeout(30), google_http_open(req, timeout=30) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise BridgeError(f'oauth_{operation}_http_{exc.code}') from None
+    except (OSError, ValueError, http.client.HTTPException, _GoogleDeadlineExceeded):
+        raise BridgeError(f'oauth_{operation}_failed') from None
+    if not isinstance(result, dict) or 'error' in result:
+        raise BridgeError(f'oauth_{operation}_failed')
+    return result
+
+
 def exchange_code(client_id, client_secret, code, redirect_uri, verifier):
     data = urllib.parse.urlencode({
         'client_id': client_id, 'client_secret': client_secret,
@@ -101,24 +125,51 @@ def exchange_code(client_id, client_secret, code, redirect_uri, verifier):
         'grant_type': 'authorization_code',
     }).encode()
     req = urllib.request.Request(GOOGLE_TOKEN_URL, data, {'Content-Type': 'application/x-www-form-urlencoded'})
-    try:
-        with google_http_open(req, timeout=30) as response:
-            result = json.load(response)
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        raise BridgeError(f'oauth_exchange_http_{exc.code}') from None
-    except (OSError, ValueError, http.client.HTTPException):
-        raise BridgeError('oauth_exchange_failed') from None
-    token = result.get('refresh_token') if isinstance(result, dict) else None
-    if not isinstance(token, str) or not token.strip():
+    result = request_json(req, 'exchange')
+    access_token, refresh_token = result.get('access_token'), result.get('refresh_token')
+    if not isinstance(refresh_token, str) or not refresh_token.strip():
         raise BridgeError('oauth_refresh_token_missing')
-    return token
+    if not valid_access_token(access_token):
+        raise BridgeError('oauth_access_token_invalid')
+    return access_token, refresh_token
+
+
+def configured_account(path):
+    try:
+        config = (path or Path(DEFAULT_CONFIG)).expanduser()
+        values = tomllib.loads(config.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        if path is None:
+            return None
+        raise BridgeError('oauth_config_unreadable') from None
+    except (OSError, ValueError):
+        raise BridgeError('oauth_config_unreadable') from None
+    account = values.get('gmail_account')
+    if account is not None and not valid_email(account):
+        raise BridgeError('oauth_config_invalid_account')
+    return account
+
+
+def valid_email(address):
+    return isinstance(address, str) and address.isprintable() and re.fullmatch(r'[^@\s]+@[^@\s]+', address) is not None
+
+
+def verify_account(access_token, expected_account):
+    req = urllib.request.Request(GMAIL_API_ROOT+'/gmail/v1/users/me/profile',
+                                 headers={'Authorization': 'Bearer '+access_token})
+    address = request_json(req, 'profile').get('emailAddress')
+    if not valid_email(address):
+        raise BridgeError('oauth_profile_invalid_account')
+    if expected_account is not None and address.lower() != expected_account.lower():
+        raise BridgeError('gmail_account_mismatch')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--client-secrets', required=True, type=Path, help='Downloaded Desktop OAuth client JSON')
     parser.add_argument('--output', type=Path, default=Path(DEFAULT_OUTPUT), help='Destination authorized_user JSON')
+    parser.add_argument('--config', type=Path, help='Bridge config containing the expected Gmail account')
+    parser.add_argument('--force', action='store_true', help='Replace an existing authorized_user file')
     parser.add_argument('--port', type=int, default=0, help='Local callback port (default: an available port)')
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
@@ -128,13 +179,20 @@ def main():
         output = args.output.expanduser()
         if client_path.resolve() == output.resolve():
             raise BridgeError('oauth_output_is_client_file')
+        if not args.force and os.path.lexists(output):
+            raise BridgeError('oauth_output_exists')
+        expected_account = configured_account(args.config)
         client_id, client_secret = load_client(client_path)
         code, redirect_uri, verifier = receive_code(client_id, args.port)
-        refresh_token = exchange_code(client_id, client_secret, code, redirect_uri, verifier)
+        access_token, refresh_token = exchange_code(client_id, client_secret, code, redirect_uri, verifier)
+        verify_account(access_token, expected_account)
         credentials = {'type': 'authorized_user', 'client_id': client_id,
                        'client_secret': client_secret, 'refresh_token': refresh_token}
         output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        atomic_write(output, (json.dumps(credentials, indent=2)+'\n').encode())
+        try:
+            atomic_write(output, (json.dumps(credentials, indent=2)+'\n').encode(), replace=args.force)
+        except FileExistsError:
+            raise BridgeError('oauth_output_exists') from None
     except BridgeError as exc:
         print(str(exc), file=sys.stderr)
         return 1

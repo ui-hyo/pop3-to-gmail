@@ -133,14 +133,17 @@ class Config:
                                   self.gmail_account.lower()]).encode())
 
 
-def atomic_write(path: Path, data: bytes):
+def atomic_write(path: Path, data: bytes, *, replace=True):
     fd, name = tempfile.mkstemp(prefix='.tmp-', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(name, path)
+        if replace:
+            os.replace(name, path)
+        else:
+            os.link(name, path)  # Atomic publish that preserves a concurrently created destination.
         d = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(d)
@@ -285,7 +288,7 @@ class State:
     # a delete that is pending or only reconciled by absence, a source that
     # vanished without our confirmed delete, and an unconfirmed-delete history.
     PRUNABLE_SPOOL = """
-      SELECT m.uid FROM messages m
+      SELECT m.uid, m.gmail_id FROM messages m
       WHERE m.status IN ('imported','existing') AND m.gmail_id IS NOT NULL
         AND m.error IS NULL AND m.source_issue IS NULL AND m.cleanup_issue IS NULL
         AND ((m.present=1 AND m.cleanup_state IS NULL AND m.source_deleted_at IS NULL)
@@ -304,7 +307,7 @@ class State:
         removed = 0
         for row in self.db.execute(self.PRUNABLE_SPOOL).fetchall():
             path = self.spool(row['uid'])
-            if path.name in files:
+            if path.name in files and valid_message_id(row['gmail_id']):
                 path.unlink(missing_ok=True)
                 removed += 1
         return removed
@@ -492,12 +495,59 @@ class _NoGoogleRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _GoogleDeadlineExceeded(Exception):
+    # socket.create_connection catches OSError and tries another address.
+    # A wall-clock timeout must escape that loop.
+    pass
+
+
+class _GoogleConnectError(OSError):
+    """Connection failed before any Gmail or OAuth request could be sent."""
+
+    def __init__(self, timed_out):
+        super().__init__()
+        self.timed_out = timed_out
+
+
+class _GoogleHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        deadline = time.monotonic()+self.timeout
+        self.timeout = min(self.timeout, 10)
+        try:
+            super().connect()
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                raise _GoogleDeadlineExceeded()
+            self.sock.settimeout(remaining)
+        except (OSError, _GoogleDeadlineExceeded) as exc:
+            with contextlib.suppress(OSError):
+                self.close()
+            raise _GoogleConnectError(isinstance(exc, (TimeoutError, _GoogleDeadlineExceeded))) from None
+
+
+class _GoogleHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_GoogleHTTPSConnection, req, context=self._context)
+
+
 # Never forward a bearer token or replay an upload to a redirect target.
-google_http_open = urllib.request.build_opener(_NoGoogleRedirect()).open
+google_http_open = urllib.request.build_opener(_GoogleHTTPSHandler(), _NoGoogleRedirect()).open
 
 
 def _raise_gmail_timeout(signum, frame):
-    raise TimeoutError()
+    raise _GoogleDeadlineExceeded()
+
+
+def valid_access_token(value):
+    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9._~+/-]+=*', value) is not None
+
+
+def valid_message_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', value) is not None
+
+
+def _valid_label_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]+', value) is not None
 
 
 @contextlib.contextmanager
@@ -545,9 +595,13 @@ class Gmail:
             rejected = oauth or exc.code in (400, 401, 403, 404, 413, 429)
             raise GmailError(f'{prefix}_http_{exc.code}', rejected=rejected) from None
         except urllib.error.URLError as exc:
-            code = 'timeout' if isinstance(exc.reason, TimeoutError) else 'connection_failed'
+            reason = exc.reason
+            if isinstance(reason, _GoogleConnectError):
+                code = 'timeout' if reason.timed_out else 'connection_failed'
+                raise GmailError(f'{prefix}_{code}', rejected=True) from None
+            code = 'timeout' if isinstance(reason, TimeoutError) else 'connection_failed'
             raise GmailError(f'{prefix}_{code}', rejected=oauth) from None
-        except TimeoutError:
+        except (TimeoutError, _GoogleDeadlineExceeded):
             raise GmailError(f'{prefix}_timeout', rejected=oauth) from None
         except (OSError, http.client.HTTPException):
             raise GmailError(f'{prefix}_connection_failed', rejected=oauth) from None
@@ -580,7 +634,7 @@ class Gmail:
                                      {'Content-Type': 'application/x-www-form-urlencoded'})
         result = self._request_json(req, deadline, oauth=True)
         token, expires_in = result.get('access_token'), result.get('expires_in')
-        if (not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9._~+/-]+=*', token)
+        if (not valid_access_token(token)
                 or type(expires_in) is not int or expires_in <= 0):
             raise GmailError('gmail_oauth_invalid_response', rejected=True)
         self._access_token = token
@@ -614,7 +668,10 @@ class Gmail:
         params = dict(params or {})
         parts = ['gmail', 'v1', 'users', self.cfg.gmail_account, *resource]
         if method in ('get', 'modify'):
-            parts.append(params.pop('id'))
+            gid = params.pop('id', None)
+            if not valid_message_id(gid):
+                raise GmailError('gmail_invalid_id', rejected=True)
+            parts.append(gid)
         if method in ('getProfile', 'modify', 'import'):
             parts.append('profile' if method == 'getProfile' else method)
         if method == 'import':
@@ -649,18 +706,24 @@ class Gmail:
             raise BridgeError('gmail_account_mismatch')
 
     def label(self):
-        matches = [x['id'] for x in self.call(['labels'], 'list').get('labels', []) if x['name'] == self.cfg.gmail_label]
-        if len(matches) == 1:
-            return matches[0]
-        if matches:
+        matches = [x.get('id') for x in self.call(['labels'], 'list').get('labels', []) if x['name'] == self.cfg.gmail_label]
+        if len(matches) > 1:
             raise BridgeError('ambiguous_gmail_label')
-        return self.call(['labels'], 'create', body={'name': self.cfg.gmail_label,
-                          'labelListVisibility': 'labelShow', 'messageListVisibility': 'show'})['id']
+        if matches:
+            lid = matches[0]
+        else:
+            result = self.call(['labels'], 'create', body={'name': self.cfg.gmail_label,
+                               'labelListVisibility': 'labelShow', 'messageListVisibility': 'show'})
+            lid = result.get('id')
+        if not _valid_label_id(lid):
+            raise GmailError('gmail_invalid_response')
+        return lid
 
     @staticmethod
     def _message_labels(gid, obj):
-        labels = obj.get('labelIds', [])
-        if obj.get('id') != gid or not isinstance(labels, list) or any(not isinstance(x, str) for x in labels):
+        labels = obj.get('labelIds')
+        if (obj.get('id') != gid or not isinstance(labels, list)
+                or any(not _valid_label_id(label) for label in labels)):
             raise GmailError('gmail_invalid_response')
         return labels
 
@@ -701,26 +764,29 @@ class Gmail:
         else:
             params['labelIds'] = [label]
         data = self.call(['messages'], 'list', params)
+        ids = self._search_ids(data, params['maxResults'])
         foreign = None
-        for item in data.get('messages', []):
+        for gid in ids:
             if self.time_left() < 5:
                 # Out of time for this run, not an oversized result: the caller keeps
                 # prepared/importing and searches again next run (never a resend).
                 raise GmailError('cycle_time_budget', rejected=True)
             if not row['mid']:
-                metadata = self.call(['messages'], 'get', {'id': item['id'], 'format': 'metadata',
+                metadata = self.call(['messages'], 'get', {'id': gid, 'format': 'metadata',
                                      'metadataHeaders': ['X-Email2Gmail-Key']})
+                if metadata.get('id') != gid:
+                    raise GmailError('gmail_invalid_response')
                 markers = [h['value'] for h in metadata.get('payload', {}).get('headers', [])
                            if h.get('name', '').lower() == 'x-email2gmail-key']
                 if row['marker'] not in markers:
                     continue
-            raw = self.raw(item['id'])
+            raw = self.raw(gid)
             if fingerprint(raw) != row['fingerprint']:
                 continue
             if row['marker'] in [str(v) for v in headers(raw).get_all('X-Email2Gmail-Key', [])]:
-                return item['id'], True
+                return gid, True
             if row['mid'] and foreign is None:
-                foreign = item['id']
+                foreign = gid
         if foreign is not None:
             return foreign, False
         if data.get('nextPageToken'):
@@ -728,15 +794,42 @@ class Gmail:
             raise BridgeError('gmail_search_limit')
         return None, False
 
+    @staticmethod
+    def _search_ids(data, limit):
+        messages = data.get('messages', [])
+        estimate = data.get('resultSizeEstimate', 0)
+        next_page = data.get('nextPageToken', '')
+        if ('messages' not in data and 'resultSizeEstimate' not in data
+                or not isinstance(messages, list) or len(messages) > limit
+                or type(estimate) is not int or not 0 <= estimate <= 0xffffffff
+                or not isinstance(next_page, str)):
+            raise GmailError('gmail_invalid_response')
+        # The count is an estimate. A positive estimate with an empty page, or
+        # more estimated results without a continuation, cannot prove absence.
+        if (not messages and (estimate or next_page)) or (estimate > len(messages) and not next_page):
+            raise GmailError('gmail_invalid_response')
+        ids = []
+        for msg in messages:
+            if not isinstance(msg, dict) or not valid_message_id(msg.get('id')):
+                raise GmailError('gmail_invalid_response')
+            ids.append(msg['id'])
+        if len(set(ids)) != len(ids):
+            raise GmailError('gmail_invalid_response')
+        return ids
+
     def add_label(self, gid, label):
-        self.call(['messages'], 'modify', {'id': gid}, {'addLabelIds': [label]})
+        if not _valid_label_id(label):
+            raise GmailError('gmail_invalid_id', rejected=True)
+        result = self.call(['messages'], 'modify', {'id': gid}, {'addLabelIds': [label]})
+        if result.get('id') != gid:
+            raise GmailError('gmail_invalid_response')
 
     def import_mail(self, path, label, dated):
         result = self.call(['messages'], 'import',
                            {'internalDateSource': 'dateHeader' if dated else 'receivedTime',
                             'neverMarkSpam': False, 'processForCalendar': False, 'deleted': False},
                            {'labelIds': ['INBOX', 'UNREAD', label]}, upload=path)
-        if not isinstance(result.get('id'), str) or not result['id']:
+        if not valid_message_id(result.get('id')):
             raise GmailError('gmail_missing_import_id')
         return result['id']
 
@@ -845,9 +938,12 @@ def deliver(cfg, state, gmail, row, label, now):
         state.update(uid, status='existing', gmail_id=match, error=None)
         path.unlink(missing_ok=True)
         return
+    dated = message_date(raw) is not None
+    if hasattr(gmail, 'time_left') and gmail.time_left() < 30:
+        raise GmailError('cycle_time_budget', rejected=True)
     state.update(uid, status='importing', attempts=row['attempts']+1, error=None, next_try=now+120)
     try:
-        gid = gmail.import_mail(path, label, message_date(raw) is not None)
+        gid = gmail.import_mail(path, label, dated)
     except GmailError as e:
         if e.rejected:
             permanent = str(e) in ('gmail_http_400', 'gmail_http_413')

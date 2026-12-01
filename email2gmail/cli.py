@@ -236,9 +236,11 @@ def requeue_blocked(cfg, ref=None, token=None, apply=False):
 
 
 def once(cfg, max_messages=None, force_notice=False):
-    state = State(cfg)
+    cfg.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state = None
     try:
         with lock(cfg.state/'sync.lock'):
+            state = State(cfg)
             state.set('last_attempt', time.time())
             with contextlib.suppress(OSError):
                 state.prune_delivered_spool()  # same write lock as delivery
@@ -273,7 +275,8 @@ def once(cfg, max_messages=None, force_notice=False):
             unresolved = state.unresolved_count()
             return 1 if state.get('last_error') or unresolved or state.get('telegram_error') or state.get('cleanup_error') else 0
     finally:
-        state.close()
+        if state:
+            state.close()
 
 
 def watchdog(cfg):

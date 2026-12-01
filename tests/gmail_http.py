@@ -154,7 +154,9 @@ class GmailHTTPBackend:
             if 'q' in params:
                 ids = [g for g in ids if message_id(self.messages[g][0]) == params['q'].removeprefix('rfc822msgid:')]
             ids = [g for g in ids if all(label in self.messages[g][1] for label in params.get('labelIds', []))]
-            out = {'messages': [{'id': g} for g in ids[:params['maxResults']]]} if ids else {}
+            out = {'resultSizeEstimate': len(ids)}
+            if ids:
+                out['messages'] = [{'id': gid} for gid in ids[:params['maxResults']]]
             if len(ids) > params['maxResults']:
                 out['nextPageToken'] = 'next'
             return out

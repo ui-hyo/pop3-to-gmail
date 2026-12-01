@@ -234,3 +234,21 @@ class OwnMarkerReconciliationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FirstRunLockTest(unittest.TestCase):
+    def test_competing_first_run_does_not_create_state_before_lock(self):
+        import tempfile
+        from pathlib import Path
+        from email2gmail.cli import once
+        from email2gmail.core import Config, lock
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Config('gmail@example.invalid', 'pop@example.invalid', 'pop.example.invalid', '1',
+                         state_dir=directory)
+            lock_path = Path(directory)/'sync.lock'
+            with lock(lock_path):
+                with self.assertRaisesRegex(BridgeError, '^already_running$'):
+                    once(cfg)
+                self.assertFalse((Path(directory)/'state.sqlite3').exists())
+                self.assertFalse((Path(directory)/'spool').exists())

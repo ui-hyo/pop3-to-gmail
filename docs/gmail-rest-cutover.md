@@ -13,7 +13,7 @@ Run these steps as the user that owns the bridge, from its installation director
    ```
 
 2. Save the previous code revision, units and config. With all writers stopped, make a private backup of the SQLite database, any SQLite sidecar files and `spool/` together from the configured `state_dir`. Keep using that operating directory and its existing `sync.lock`. Set `source_cleanup_enabled = false` to pause automatic POP deletion. Record the previous deletion and retention settings.
-3. Install the new code and service unit, then run `systemctl --user daemon-reload`. Set `gmail_credentials_file` to the existing authorized-user JSON or create a file using the [Desktop OAuth login command](../README.md#setup). The same destination Gmail account is required. Remove the old `gws_bin` config key once you have saved the previous config.
+3. Install the new code and service unit, then run `systemctl --user daemon-reload`. Set `gmail_credentials_file` to the existing authorized-user JSON or create a file using the [Desktop OAuth login command](../README.md#setup). When issuing a token for an External app, publish it as **In production** first. Gmail refresh tokens issued in **Testing** expire after seven days. A Personal mode project can authorize its own account without verification. Keep the same destination account and point the login command at the running config with `--config PATH`. Use `--force` for intentional credential replacement. Remove the old `gws_bin` config key once you have saved the previous config.
 4. Keep the timers stopped. Check account access with `probe`, then send a new test message with a recognizable subject, body and attachment to the source mailbox. Run one bounded sync.
 
    ```bash
@@ -22,9 +22,9 @@ Run these steps as the user that owns the bridge, from its installation director
    python3 -m email2gmail.cli status
    ```
 
-   The limit applies separately to recovery and new messages. Verify the selected test message has exactly one Gmail copy, with matching body and attachment contents, attachment filename and the configured label. Verify the POP original is still present. If its status is `importing`, let the next run reconcile the copy while deletion is paused. Keep the database and spool intact.
-5. Run `python3 -m email2gmail.cli cleanup` to preview aged candidates. Compare missing or unavailable Gmail copies, mismatches, spam/trash holds and unconfirmed deletions against the baseline. The test message follows your existing retention period.
-6. After validation, restore the previous deletion and retention settings, start the timers with `systemctl --user start email2gmail.timer email2gmail-watchdog.timer`, and check subsequent runs with `python3 -m email2gmail.cli health`.
+   The limit applies separately to recovery and new messages. Verify the selected test message has exactly one Gmail copy, with matching body and attachment contents, attachment filename and the configured label. Verify the POP original is still present. Keep deletion paused while the test mail is `prepared` or `importing`. After its retry interval, run `python3 -m email2gmail.cli once --max-messages 1` and `python3 -m email2gmail.cli status` again until the test mail reaches `imported`. To confirm a specific mail when other items ran in the same cycle, match its `Message-ID` without the enclosing angle brackets against `messages.mid` in a read-only query on the active SQLite database and check `messages.status`. Keep the database and spool intact.
+5. Run `python3 -m email2gmail.cli cleanup` to preview aged candidates. Preview includes the final UIDL and Gmail label checks and issues no POP deletions. Compare missing or unavailable Gmail copies, mismatches, spam/trash holds and unconfirmed deletions against the baseline. The test message follows your existing retention period.
+6. After confirming the test mail is `imported` and reviewing the preview, restore the previous deletion and retention settings, start the timers with `systemctl --user start email2gmail.timer email2gmail-watchdog.timer`, and check subsequent runs with `python3 -m email2gmail.cli health`.
 
 ## Rollback
 

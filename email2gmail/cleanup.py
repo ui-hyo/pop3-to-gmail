@@ -100,10 +100,10 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
                 continue
             candidates.append((n, uid))
         result['eligible'] = len(candidates)
-        if not apply or not candidates:
+        if not candidates:
             return result
         staged_uids = []
-        staging = True
+        staging = apply
         try:
             for number, uid in sorted(candidates, reverse=True):
                 # The session stays open throughout verification and staging.
@@ -120,12 +120,17 @@ def cleanup(cfg, state: State, *, apply=False, gmail=None, source=None, now=None
                     result['eligible'] -= 1
                     hold(uid, 'spam_trash')
                     continue
-                state.update(uid, cleanup_state='pending', cleanup_issue=None)
-                staged_uids.append(uid)
-                source.delete(number)
+                if apply:
+                    state.update(uid, cleanup_state='pending', cleanup_issue=None)
+                    staged_uids.append(uid)
+                    source.delete(number)
+            if not apply:
+                return result
             source.commit_deletions()
             finished = True
         except Exception:
+            if not staging:
+                raise
             # Without a positive QUIT reply the result is unknown; never claim success.
             finished = True
             with contextlib.suppress(Exception):

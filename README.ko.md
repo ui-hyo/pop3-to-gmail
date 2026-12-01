@@ -27,14 +27,16 @@ English: [README.md](README.md)
 ## 설치와 설정
 
 1. 이 저장소를 `~/email2gmail`에 받습니다. 다른 경로를 쓰면 service unit 두 개의 `WorkingDirectory`를 고칩니다. 기존 설치는 [Gmail REST 전환 절차](docs/gmail-rest-cutover.md)를 따릅니다.
-2. Google Cloud 프로젝트에서 Gmail API를 활성화하고 Desktop OAuth 클라이언트 JSON을 내려받습니다. 동의 화면이 테스트 모드라면 대상 Gmail 계정을 테스트 사용자로 추가합니다. 아래 명령이 표시하는 루프백 주소를 브라우저에서 열고 `gmail_account`로 설정할 계정에 `gmail.modify` 권한을 승인합니다.
+2. Google Cloud 프로젝트에서 Gmail API를 활성화하고 Desktop OAuth 클라이언트 JSON을 내려받습니다. 외부 앱은 게시 상태를 **In production**으로 바꾼 뒤 승인합니다. **Testing** 상태에서 Gmail 권한으로 발급한 refresh token은 7일 뒤 만료됩니다. 본인 계정 전용 Personal 모드 프로젝트는 앱 검증 없이 승인할 수 있습니다. [Google OAuth 토큰 만료](https://developers.google.com/identity/protocols/oauth2#expiration) · [Personal 모드 설정](https://support.google.com/cloud/answer/15544987)
+
+   아래 명령이 표시하는 일회용 루프백 주소를 브라우저에서 열고 `gmail_account`로 설정할 계정에 `gmail.modify` 권한을 승인합니다.
 
    ```bash
    cd ~/email2gmail
    python3 -m email2gmail.oauth_login --client-secrets /path/to/desktop-client.json
    ```
 
-   인증 파일은 `~/.config/email2gmail/gmail-oauth.json`에 저장됩니다. 다른 경로를 쓰려면 `--output PATH`와 `gmail_credentials_file`에 같은 경로를 지정합니다. 원격 호스트에서 실행한다면 `--port PORT`를 지정하고 SSH로 해당 루프백 포트를 브라우저가 있는 머신에 전달합니다. [Google Desktop OAuth 설정](https://developers.google.com/identity/protocols/oauth2/native-app)
+   새 토큰으로 Gmail 프로필을 확인한 뒤 `~/.config/email2gmail/gmail-oauth.json`에 저장합니다. 설정에 `gmail_account`가 있으면 계정이 일치해야 합니다. 별도 설정 파일은 `--config PATH`로 지정하고, 인증 파일 경로를 바꾸려면 `--output PATH`와 `gmail_credentials_file`에 같은 경로를 지정합니다. 기존 인증 파일을 교체하려면 `--force`가 필요합니다. 원격 호스트에서 실행한다면 `--port PORT`를 지정하고 SSH로 해당 루프백 포트를 브라우저가 있는 머신에 전달합니다. [Google Desktop OAuth 설정](https://developers.google.com/identity/protocols/oauth2/native-app)
 3. `config.example.toml`을 `~/.config/email2gmail/config.toml`에 복사해 계정, POP3 호스트, Telegram 채팅 ID, Gmail OAuth 파일 경로를 설정합니다. 실제 설정은 저장소 밖에 두고 파일 권한을 600으로 제한합니다.
 4. 설정의 `credentials_file`(기본 `~/.config/email2gmail/secrets.env`)에 아래 세 값을 둡니다. 파일 권한은 600으로 제한합니다.
 
@@ -106,7 +108,7 @@ python3 -m email2gmail.cli requeue <ref> --token <token> --apply
 
 ## 중복 방지와 복구
 
-SQLite 상태는 `state_dir`(기본 `~/.local/state/email2gmail/runtime`)의 `state.sqlite3`에 있습니다. 미완료 메일과 운영자가 `ignored`로 보존한 메일만 같은 디렉터리의 private `spool/`에 남기고 Gmail 성공 후 삭제합니다. 상태 DB는 삭제하거나 다른 계정과 공유하지 마세요. Gmail/POP 계정 identity가 달라지면 실행을 거부합니다. 계정 비밀번호나 Telegram 토큰 변경은 자격 증명 파일 갱신 후 다음 실행·알림에 반영됩니다. Gmail 인증을 갱신하려면 같은 대상 계정으로 위 로그인 명령을 다시 실행합니다.
+SQLite 상태는 `state_dir`(기본 `~/.local/state/email2gmail/runtime`)의 `state.sqlite3`에 있습니다. 미완료 메일과 운영자가 `ignored`로 보존한 메일만 같은 디렉터리의 private `spool/`에 남기고 Gmail 성공 후 삭제합니다. 상태 DB는 삭제하거나 다른 계정과 공유하지 마세요. Gmail/POP 계정 identity가 달라지면 실행을 거부합니다. 계정 비밀번호나 Telegram 토큰 변경은 자격 증명 파일 갱신 후 다음 실행·알림에 반영됩니다. Gmail 인증을 갱신하려면 같은 대상 계정으로 위 로그인 명령을 `--force`와 함께 다시 실행합니다.
 
 - `imported`: Gmail ID가 확인된 복사본
 - `existing`: 같은 Message-ID와 내용이 이미 Gmail에 있어 라벨만 추가
@@ -123,7 +125,7 @@ POP UIDL의 지속성을 전제로 하되 크기가 달라지거나 삭제 후 �
 
 ## Gmail 확인 후 원본 서버 정리 (기본 비활성)
 
-`source_cleanup_enabled=false`가 기본값입니다. 다음 명령은 삭제 후보 건수만 확인합니다.
+`source_cleanup_enabled=false`가 기본값입니다. 다음 명령은 최종 UIDL과 Gmail 라벨을 재확인한 뒤 삭제 후보 건수를 표시합니다.
 
 ```bash
 python3 -m email2gmail.cli cleanup

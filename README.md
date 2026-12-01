@@ -51,19 +51,26 @@ a duplicate or a missing message. The tool is built around that problem:
 1. Clone this repository to `~/email2gmail`. If you use another path, edit `WorkingDirectory` in the
    two service units. For an existing installation, follow the [Gmail REST cutover](docs/gmail-rest-cutover.md).
 2. Enable the Gmail API in your Google Cloud project and download your Desktop OAuth client JSON.
-   If the consent screen is configured for testing, add the destination account as a test user.
-   Run the login command and open the loopback URL it prints in your browser. Select the same
-   account you will set as `gmail_account`.
+   For an External app, set the publishing status to **In production** before authorizing.
+   Gmail refresh tokens issued in **Testing** expire after seven days. A project configured in
+   Personal mode for your own account can authorize without app verification.
+   [Google OAuth token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
+   · [Personal mode setup](https://support.google.com/cloud/answer/15544987)
+
+   Run the login command and open its one-time loopback URL. Select the account you will set as
+   `gmail_account`.
 
    ```bash
    cd ~/email2gmail
    python3 -m email2gmail.oauth_login --client-secrets /path/to/desktop-client.json
    ```
 
-   The command stores credentials in a private file at `~/.config/email2gmail/gmail-oauth.json`.
-   To use a different location, pass `--output PATH` and set `gmail_credentials_file` to the same
-   path. On a remote host, run with `--port PORT` and forward that loopback port through SSH
-   to the browser's machine. [Google Desktop OAuth setup](https://developers.google.com/identity/protocols/oauth2/native-app)
+   The command checks the Gmail profile with the new token before writing
+   `~/.config/email2gmail/gmail-oauth.json`. It checks `gmail_account` when it is configured.
+   Use `--config PATH` for a custom bridge config. Use `--output PATH` with the same path in
+   `gmail_credentials_file` for a custom credentials location. Replacing an existing credentials
+   file requires `--force`. On a remote host, run with `--port PORT` and forward that loopback
+   port through SSH to the browser's machine. [Google Desktop OAuth setup](https://developers.google.com/identity/protocols/oauth2/native-app)
 3. Create the config directory, copy the example, fill it in and restrict it:
 
    ```bash
@@ -188,8 +195,8 @@ The watchdog and Telegram cannot report a host that is down. Use an external hea
 
 ## Source cleanup
 
-`source_cleanup_enabled = false` is the default. `cleanup` without `--apply` only counts
-candidates. With `source_cleanup_enabled = true`, the tool checks once an hour
+`source_cleanup_enabled = false` is the default. `cleanup` without `--apply` counts
+candidates after a final UIDL and Gmail label check. With `source_cleanup_enabled = true`, the tool checks once an hour
 (`cleanup_interval_seconds`) and deletes source mail that satisfies every one of these conditions:
 
 - the import succeeded and its Gmail ID is recorded;
