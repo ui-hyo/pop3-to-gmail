@@ -1,0 +1,34 @@
+# Gmail REST cutover and rollback
+
+Run these steps as the user that owns the bridge, from its installation directory. If the service uses a custom config, use the same `--config /path/config.toml` before each CLI subcommand.
+
+## Cutover
+
+1. Stop both timers and wait for any running oneshot services to finish. Pause manual syncs and manual deletion during the cutover.
+
+   ```bash
+   systemctl --user stop email2gmail.timer email2gmail-watchdog.timer
+   systemctl --user is-active email2gmail.service email2gmail-watchdog.service
+   python3 -m email2gmail.cli status
+   ```
+
+2. Save the previous code revision, units and config. With all writers stopped, make a private backup of the SQLite database, any SQLite sidecar files and `spool/` together from the configured `state_dir`. Keep using that operating directory and its existing `sync.lock`. Set `source_cleanup_enabled = false` to pause automatic POP deletion. Record the previous deletion and retention settings.
+3. Install the new code and service unit, then run `systemctl --user daemon-reload`. Set `gmail_credentials_file` to the existing authorized-user JSON or create a file using the [Desktop OAuth login command](../README.md#setup). The same destination Gmail account is required. Remove the old `gws_bin` config key once you have saved the previous config.
+4. Keep the timers stopped. Check account access with `probe`, then send a new test message with a recognizable subject, body and attachment to the source mailbox. Run one bounded sync.
+
+   ```bash
+   python3 -m email2gmail.cli probe
+   python3 -m email2gmail.cli once --max-messages 1
+   python3 -m email2gmail.cli status
+   ```
+
+   The limit applies separately to recovery and new messages. Verify the selected test message has exactly one Gmail copy, with matching body and attachment contents, attachment filename and the configured label. Verify the POP original is still present. If its status is `importing`, let the next run reconcile the copy while deletion is paused. Keep the database and spool intact.
+5. Run `python3 -m email2gmail.cli cleanup` to preview aged candidates. Compare missing or unavailable Gmail copies, mismatches, spam/trash holds and unconfirmed deletions against the baseline. The test message follows your existing retention period.
+6. After validation, restore the previous deletion and retention settings, start the timers with `systemctl --user start email2gmail.timer email2gmail-watchdog.timer`, and check subsequent runs with `python3 -m email2gmail.cli health`.
+
+## Rollback
+
+1. Stop both timers, wait for running services and manual commands to finish, and pause automatic deletion again.
+2. Back up the **latest post-cutover** database and spool, keeping the operating `state_dir` and `sync.lock` in place. Use those latest files with the previous code so its recovery can see imports and pending work created during the cutover.
+3. Restore the old code, units and its Gmail authentication setup. Remove `gmail_credentials_file` from the active config and restore the previous CLI path setting. Check the account pair and `state_dir`, then reload the user service manager.
+4. With deletion paused, repeat `probe`, `once --max-messages 1`, `status` and the cleanup preview. Let the existing recovery reconcile `importing` and unconfirmed POP deletion rows. Restore the previous cleanup setting and timers after the checks pass.

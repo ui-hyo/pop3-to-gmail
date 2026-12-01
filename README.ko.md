@@ -1,6 +1,6 @@
 # pop3-to-gmail
 
-POP3 메일함의 메일을 Gmail로 복사하고 Telegram으로 처리 건수와 상태를 알립니다. Python 패키지와 명령 이름은 `email2gmail`입니다. Gmail의 "다른 계정의 메일 확인" 기능이 [종료되는 것](https://support.google.com/mail/answer/16604719)을 대신하기 위해 직접 운영하는 도구입니다. Python 3.11 이상과 로그인된 `gws` CLI가 필요하며 Python 외부 패키지는 없습니다.
+POP3 메일함의 메일을 Gmail로 복사하고 Telegram으로 처리 건수와 상태를 알립니다. Python 패키지와 명령 이름은 `email2gmail`입니다. Gmail의 "다른 계정의 메일 확인" 기능이 [종료되는 것](https://support.google.com/mail/answer/16604719)을 대신하기 위해 직접 운영하는 도구입니다. Python 3.11 이상에서 Gmail REST API를 호출하며 Python 외부 패키지는 없습니다.
 
 English: [README.md](README.md)
 
@@ -20,15 +20,22 @@ English: [README.md](README.md)
 
 - systemd 사용자 unit을 쓸 수 있는 Linux
 - Python 3.11 이상
-- [`gws` CLI](https://www.npmjs.com/package/@googleworkspace/cli)(`@googleworkspace/cli`). Google이 공식 지원하는 제품은 아니라고 패키지에 명시되어 있습니다.
+- Gmail API를 활성화한 Google Cloud 프로젝트와 Desktop OAuth 클라이언트
 - TLS로 접속할 수 있는 POP3 서버(기본 포트 995)
 - Telegram 봇 토큰과 알림을 받을 채팅의 숫자 ID
 
 ## 설치와 설정
 
-1. `gws` CLI를 설치하고 OAuth client를 준비합니다. Google Cloud 프로젝트가 필요하며 [gws 인증 안내](https://github.com/googleworkspace/cli#authentication)를 따릅니다. 그다음 `gws auth login`으로 Gmail `gmail.modify` 권한을 가진 계정에 로그인합니다.
-2. 이 저장소를 `~/email2gmail`에 받습니다. 다른 경로를 쓰면 service unit 두 개의 `WorkingDirectory`를 고칩니다.
-3. `mkdir -p ~/.config/email2gmail`로 설정 디렉터리를 만들고 `config.example.toml`을 `~/.config/email2gmail/config.toml`에 복사해 계정, POP3 호스트, Telegram 채팅 ID, gws 절대 경로를 설정합니다. 실제 설정은 저장소 밖에 두고 파일 권한을 600으로 제한합니다.
+1. 이 저장소를 `~/email2gmail`에 받습니다. 다른 경로를 쓰면 service unit 두 개의 `WorkingDirectory`를 고칩니다. 기존 설치는 [Gmail REST 전환 절차](docs/gmail-rest-cutover.md)를 따릅니다.
+2. Google Cloud 프로젝트에서 Gmail API를 활성화하고 Desktop OAuth 클라이언트 JSON을 내려받습니다. 동의 화면이 테스트 모드라면 대상 Gmail 계정을 테스트 사용자로 추가합니다. 아래 명령이 표시하는 루프백 주소를 브라우저에서 열고 `gmail_account`로 설정할 계정에 `gmail.modify` 권한을 승인합니다.
+
+   ```bash
+   cd ~/email2gmail
+   python3 -m email2gmail.oauth_login --client-secrets /path/to/desktop-client.json
+   ```
+
+   인증 파일은 `~/.config/email2gmail/gmail-oauth.json`에 저장됩니다. 다른 경로를 쓰려면 `--output PATH`와 `gmail_credentials_file`에 같은 경로를 지정합니다. 원격 호스트에서 실행한다면 `--port PORT`를 지정하고 SSH로 해당 루프백 포트를 브라우저가 있는 머신에 전달합니다. [Google Desktop OAuth 설정](https://developers.google.com/identity/protocols/oauth2/native-app)
+3. `config.example.toml`을 `~/.config/email2gmail/config.toml`에 복사해 계정, POP3 호스트, Telegram 채팅 ID, Gmail OAuth 파일 경로를 설정합니다. 실제 설정은 저장소 밖에 두고 파일 권한을 600으로 제한합니다.
 4. 설정의 `credentials_file`(기본 `~/.config/email2gmail/secrets.env`)에 아래 세 값을 둡니다. 파일 권한은 600으로 제한합니다.
 
    ```
@@ -62,7 +69,7 @@ systemctl --user enable --now email2gmail.timer email2gmail-watchdog.timer
 loginctl enable-linger "$USER"
 ```
 
-unit은 `gws`가 자신의 `PATH`에 있고 기본 `state_dir`와 `~/.config/gws`에만 쓴다고 가정합니다. 다르면 unit의 `PATH`와 `ReadWritePaths`를 수정합니다. `linger`를 켜면 로그아웃 후에도 사용자 서비스가 실행되고 재부팅 시 시작됩니다. 호스트 전원이 켜져 있고 네트워크가 연결되어 있어야 수집과 알림이 가능합니다. 호스트 전체 중단을 직접 통지하려면 별도 머신의 외부 감시가 필요합니다.
+수집 unit은 Gmail OAuth 파일을 읽고 기본 `state_dir`에 씁니다. 다른 상태 디렉터리를 쓰면 `ReadWritePaths`를 수정합니다. `linger`를 켜면 로그아웃 후에도 사용자 서비스가 실행되고 재부팅 시 시작됩니다. 호스트 전원이 켜져 있고 네트워크가 연결되어 있어야 수집과 알림이 가능합니다. 호스트 전체 중단을 직접 통지하려면 별도 머신의 외부 감시가 필요합니다.
 
 ## 운영 명령
 
@@ -99,7 +106,7 @@ python3 -m email2gmail.cli requeue <ref> --token <token> --apply
 
 ## 중복 방지와 복구
 
-SQLite 상태는 `state_dir`(기본 `~/.local/state/email2gmail/runtime`)의 `state.sqlite3`에 있습니다. 미완료 메일과 운영자가 `ignored`로 보존한 메일만 같은 디렉터리의 private `spool/`에 남기고 Gmail 성공 후 삭제합니다. 상태 DB는 삭제하거나 다른 계정과 공유하지 마세요. Gmail/POP 계정 identity가 달라지면 실행을 거부합니다. 계정 비밀번호나 Telegram 토큰 변경은 자격 증명 파일 갱신 후 다음 실행·알림에 반영됩니다. Gmail 인증 갱신은 같은 대상 계정으로 `gws auth login`을 사용합니다.
+SQLite 상태는 `state_dir`(기본 `~/.local/state/email2gmail/runtime`)의 `state.sqlite3`에 있습니다. 미완료 메일과 운영자가 `ignored`로 보존한 메일만 같은 디렉터리의 private `spool/`에 남기고 Gmail 성공 후 삭제합니다. 상태 DB는 삭제하거나 다른 계정과 공유하지 마세요. Gmail/POP 계정 identity가 달라지면 실행을 거부합니다. 계정 비밀번호나 Telegram 토큰 변경은 자격 증명 파일 갱신 후 다음 실행·알림에 반영됩니다. Gmail 인증을 갱신하려면 같은 대상 계정으로 위 로그인 명령을 다시 실행합니다.
 
 - `imported`: Gmail ID가 확인된 복사본
 - `existing`: 같은 Message-ID와 내용이 이미 Gmail에 있어 라벨만 추가

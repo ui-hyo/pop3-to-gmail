@@ -340,9 +340,12 @@ def main():
         cfg = Config.load(args.config)
         if args.command == 'cleanup':
             from .cleanup import cleanup
-            state = State(cfg)
+            if args.apply:
+                cfg.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+            state = None
             try:
                 with lock(cfg.state/'sync.lock'):
+                    state = State(cfg, readonly=not args.apply)
                     if args.apply:
                         state.set('last_cleanup_attempt', time.time())
                     try:
@@ -357,7 +360,8 @@ def main():
                         raise
                 return 0
             finally:
-                state.close()
+                if state:
+                    state.close()
         if args.command == 'status':
             print(json.dumps(status(cfg), ensure_ascii=False, indent=2))
             return 0

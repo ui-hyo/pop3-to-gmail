@@ -41,19 +41,29 @@ a duplicate or a missing message. The tool is built around that problem:
 
 - Linux with systemd user units (the `health` command checks the timers through `systemctl`).
 - Python 3.11 or later. There are no Python package dependencies.
-- The [`gws` CLI](https://www.npmjs.com/package/@googleworkspace/cli) (`@googleworkspace/cli`),
-  logged in to the destination Gmail account with the `gmail.modify` scope. The package describes
-  itself as not an officially supported Google product.
+- A Google Cloud project with the Gmail API enabled and a Desktop OAuth client. The destination
+  Gmail account authorizes the `gmail.modify` scope.
 - A POP3 server reachable over TLS (port 995 by default).
 - A Telegram bot token and the numeric ID of the chat that receives notices.
 
 ## Setup
 
-1. Install the `gws` CLI and set up its OAuth client. This needs a Google Cloud project; follow
-   [gws authentication](https://github.com/googleworkspace/cli#authentication). Then log in to the
-   destination Gmail account: `gws auth login`.
-2. Clone this repository to `~/email2gmail`. If you use another path, edit `WorkingDirectory` in the
-   two service units.
+1. Clone this repository to `~/email2gmail`. If you use another path, edit `WorkingDirectory` in the
+   two service units. For an existing installation, follow the [Gmail REST cutover](docs/gmail-rest-cutover.md).
+2. Enable the Gmail API in your Google Cloud project and download your Desktop OAuth client JSON.
+   If the consent screen is configured for testing, add the destination account as a test user.
+   Run the login command and open the loopback URL it prints in your browser. Select the same
+   account you will set as `gmail_account`.
+
+   ```bash
+   cd ~/email2gmail
+   python3 -m email2gmail.oauth_login --client-secrets /path/to/desktop-client.json
+   ```
+
+   The command stores credentials in a private file at `~/.config/email2gmail/gmail-oauth.json`.
+   To use a different location, pass `--output PATH` and set `gmail_credentials_file` to the same
+   path. On a remote host, run with `--port PORT` and forward that loopback port through SSH
+   to the browser's machine. [Google Desktop OAuth setup](https://developers.google.com/identity/protocols/oauth2/native-app)
 3. Create the config directory, copy the example, fill it in and restrict it:
 
    ```bash
@@ -96,9 +106,9 @@ a duplicate or a missing message. The tool is built around that problem:
    loginctl enable-linger "$USER"
    ```
 
-   The units expect `gws` on their `PATH` and write only to the default `state_dir` and
-   `~/.config/gws`. Edit `PATH` and `ReadWritePaths` in the units if yours differ. With linger enabled the timers keep running after logout and
-   start at boot.
+   The sync unit reads the Gmail OAuth file and writes to the default `state_dir`. Adjust
+   `ReadWritePaths` if you set a different state directory. With linger enabled the timers keep
+   running after logout and start at boot.
 
 ### Initial range
 

@@ -8,20 +8,26 @@ from email.parser import BytesHeaderParser
 from email.utils import parsedate_to_datetime
 import fcntl
 import hashlib
+import http.client
+import itertools
 import json
 import os
 from pathlib import Path
 import poplib
 import re
+import secrets
 import shlex
+import signal
 import sqlite3
 import ssl
-import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
+import warnings
 
 
 class BridgeError(Exception):
@@ -80,7 +86,7 @@ class Config:
     credentials_file: str = '~/.config/email2gmail/secrets.env'
     telegram_file: str = '~/.config/email2gmail/secrets.env'
     state_dir: str = '~/.local/state/email2gmail/runtime'
-    gws_bin: str = 'gws'
+    gmail_credentials_file: str = '~/.config/gws/credentials.json'
     gmail_label: str = 'Email2Gmail'
     initial_days: int = 30  # -1 = all, 0 = only future UIDLs
     max_messages: int = 25
@@ -97,7 +103,13 @@ class Config:
     @classmethod
     def load(cls, path: Path) -> Config:
         try:
-            cfg = cls(**tomllib.loads(path.read_text()))
+            values = tomllib.loads(path.read_text())
+            if 'gws_bin' in values:
+                values.pop('gws_bin')
+                warnings.warn('gws_bin is deprecated and ignored. Remove it from config.toml.', stacklevel=1)
+            cfg = cls(**values)
+            if not isinstance(cfg.gmail_credentials_file, str) or not cfg.gmail_credentials_file.strip():
+                raise ValueError()
             if cfg.initial_days < -1 or cfg.max_messages < 1 or cfg.network_timeout < 1 or cfg.source_retention_days < 0:
                 raise ValueError()
             if type(cfg.source_cleanup_enabled) is not bool or type(cfg.source_retention_days) is not int or cfg.cleanup_interval_seconds < 60:
@@ -471,46 +483,169 @@ def prepare(raw, identity, uid):
     return prefix+raw, mid, marker
 
 
+GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
+GMAIL_API_ROOT = 'https://gmail.googleapis.com'
+
+
+class _NoGoogleRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Never forward a bearer token or replay an upload to a redirect target.
+google_http_open = urllib.request.build_opener(_NoGoogleRedirect()).open
+
+
+def _raise_gmail_timeout(signum, frame):
+    raise TimeoutError()
+
+
+@contextlib.contextmanager
+def _gmail_wall_timeout(seconds):
+    # urllib's socket timeout only measures inactivity. Enforce the wall-clock
+    # budget on the CLI's main thread, including during a slow upload or read.
+    if threading.current_thread() is not threading.main_thread() or any(signal.getitimer(signal.ITIMER_REAL)):
+        yield
+        return
+    previous = signal.signal(signal.SIGALRM, _raise_gmail_timeout)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 class Gmail:
     def __init__(self, cfg):
         self.cfg = cfg
         self.deadline = time.monotonic()+240
+        self._refresh_data = None
+        self._access_token = ''
+        self._refresh_at = 0.0
 
     def time_left(self):
         return self.deadline-time.monotonic()
 
-    def call(self, resource, method, params=None, body=None, upload=None):
-        cmd = [self.cfg.gws_bin, 'gmail', 'users', *resource, method,
-               '--params', json.dumps({'userId': self.cfg.gmail_account, **(params or {})})]
-        if body is not None:
-            cmd += ['--json', json.dumps(body)]
-        if upload:
-            cmd += ['--upload', str(upload), '--upload-content-type', 'message/rfc822']
-        env = {k: v for k, v in os.environ.items() if k in
-               {'HOME', 'PATH', 'LANG', 'LC_ALL', 'XDG_CONFIG_HOME', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'}}
-        remaining = self.time_left()
-        if remaining <= 0:
-            raise GmailError('cycle_time_budget', rejected=True)
+    def _remaining(self, deadline):
+        seconds = deadline-time.monotonic()
+        if seconds <= 0:
+            code = 'cycle_time_budget' if deadline == self.deadline else 'gmail_timeout'
+            raise GmailError(code, rejected=True)
+        return seconds
+
+    def _request_json(self, req, deadline, *, oauth=False):
+        timeout = self._remaining(deadline)
+        prefix = 'gmail_oauth' if oauth else 'gmail'
         try:
-            r = subprocess.run(cmd, capture_output=True, timeout=min(self.cfg.gmail_timeout, remaining), env=env,
-                               cwd=str(Path(upload).parent) if upload else None)
-        except subprocess.TimeoutExpired:
-            raise GmailError('gmail_timeout') from None
-        except OSError:
-            raise GmailError('gws_launch_failed', rejected=True) from None
-        try:
-            obj = json.loads(r.stdout)
-        except (ValueError, UnicodeDecodeError):
-            raise GmailError('gws_invalid_response') from None
-        if r.returncode or 'error' in obj:
-            code = (obj.get('error') or {}).get('code') if isinstance(obj, dict) else None
-            # Explicit client/auth/quota rejection did not accept the message. 5xx is ambiguous.
-            raise GmailError('gmail_http_'+str(code) if isinstance(code, int) else 'gws_failed',
-                             rejected=code in (400, 401, 403, 404, 413, 429))
+            with _gmail_wall_timeout(timeout), google_http_open(req, timeout=timeout) as response:
+                obj = json.load(response)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            rejected = oauth or exc.code in (400, 401, 403, 404, 413, 429)
+            raise GmailError(f'{prefix}_http_{exc.code}', rejected=rejected) from None
+        except urllib.error.URLError as exc:
+            code = 'timeout' if isinstance(exc.reason, TimeoutError) else 'connection_failed'
+            raise GmailError(f'{prefix}_{code}', rejected=oauth) from None
+        except TimeoutError:
+            raise GmailError(f'{prefix}_timeout', rejected=oauth) from None
+        except (OSError, http.client.HTTPException):
+            raise GmailError(f'{prefix}_connection_failed', rejected=oauth) from None
+        except ValueError:
+            raise GmailError(f'{prefix}_invalid_response', rejected=oauth) from None
+        if not isinstance(obj, dict) or 'error' in obj:
+            raise GmailError(f'{prefix}_invalid_response', rejected=oauth)
         return obj
 
+    def _token(self, deadline):
+        now = time.monotonic()
+        if self._access_token and now < self._refresh_at:
+            return self._access_token
+        if self._refresh_data is None:
+            # Keep the same credentials for this instance even if the file is
+            # replaced during a run after getProfile verified the account.
+            keys = ('client_id', 'client_secret', 'refresh_token')
+            try:
+                path = Path(self.cfg.gmail_credentials_file).expanduser()
+                data = json.loads(path.read_text(encoding='utf-8'))
+                fields = {key: data[key] for key in keys}
+                if any(not isinstance(value, str) or not value.strip() for value in fields.values()):
+                    raise ValueError()
+                self._refresh_data = urllib.parse.urlencode({'grant_type': 'refresh_token', **fields}).encode()
+            except (OSError, RuntimeError):
+                raise GmailError('gmail_credentials_unreadable', rejected=True) from None
+            except (KeyError, TypeError, ValueError):
+                raise GmailError('gmail_credentials_invalid', rejected=True) from None
+        req = urllib.request.Request(GOOGLE_TOKEN_URL, self._refresh_data,
+                                     {'Content-Type': 'application/x-www-form-urlencoded'})
+        result = self._request_json(req, deadline, oauth=True)
+        token, expires_in = result.get('access_token'), result.get('expires_in')
+        if (not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9._~+/-]+=*', token)
+                or type(expires_in) is not int or expires_in <= 0):
+            raise GmailError('gmail_oauth_invalid_response', rejected=True)
+        self._access_token = token
+        self._refresh_at = now + max(expires_in-30, 0)
+        return token
+
+    def _upload(self, url, request_headers, body, path, deadline):
+        boundary = 'email2gmail-' + secrets.token_hex(24)
+        prefix = (f'--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'.encode()
+                  + json.dumps(body).encode()
+                  + f'\r\n--{boundary}\r\nContent-Type: message/rfc822\r\n\r\n'.encode())
+        suffix = f'\r\n--{boundary}--\r\n'.encode()
+        try:
+            source = Path(path).open('rb')
+        except OSError:
+            raise GmailError('gmail_upload_unreadable', rejected=True) from None
+        with source:
+            try:
+                length = os.fstat(source.fileno()).st_size
+            except OSError:
+                raise GmailError('gmail_upload_unreadable', rejected=True) from None
+            data = itertools.chain((prefix,), iter(lambda: source.read(64*1024), b''), (suffix,))
+            request_headers.update({'Content-Type': f'multipart/related; boundary={boundary}',
+                                    'Content-Length': str(len(prefix)+length+len(suffix))})
+            req = urllib.request.Request(url, data, request_headers, method='POST')
+            return self._request_json(req, deadline)
+
+    def call(self, resource, method, params=None, body=None, upload=None):
+        deadline = min(self.deadline, time.monotonic()+self.cfg.gmail_timeout)
+        self._remaining(deadline)
+        params = dict(params or {})
+        parts = ['gmail', 'v1', 'users', self.cfg.gmail_account, *resource]
+        if method in ('get', 'modify'):
+            parts.append(params.pop('id'))
+        if method in ('getProfile', 'modify', 'import'):
+            parts.append('profile' if method == 'getProfile' else method)
+        if method == 'import':
+            parts.insert(0, 'upload')
+            params['uploadType'] = 'multipart'
+        url = GMAIL_API_ROOT + '/' + '/'.join(urllib.parse.quote(p, safe='') for p in parts)
+        if params:
+            query = {key: str(val).lower() if isinstance(val, bool) else val for key, val in params.items()}
+            url += '?' + urllib.parse.urlencode(query, doseq=True)
+        request_headers = {'Authorization': 'Bearer '+self._token(deadline)}
+        if method == 'import':
+            # An import whose reply was lost must be reconciled from SQLite.
+            return self._upload(url, request_headers, body, upload, deadline)
+        if method in ('create', 'modify'):
+            request_headers['Content-Type'] = 'application/json'
+            req = urllib.request.Request(url, json.dumps(body).encode(), request_headers, method='POST')
+            return self._request_json(req, deadline)
+
+        req = urllib.request.Request(url, headers=request_headers, method='GET')
+        for delay in (1, 2, None):
+            try:
+                return self._request_json(req, deadline)
+            except GmailError as exc:
+                if (delay is None or deadline-time.monotonic() <= delay
+                        or not re.fullmatch(r'gmail_http_(429|5[0-9]{2})', str(exc))):
+                    raise
+                time.sleep(delay)
+
     def verify_account(self):
-        if self.call([], 'getProfile').get('emailAddress', '').lower() != self.cfg.gmail_account.lower():
+        address = self.call([], 'getProfile').get('emailAddress')
+        if not isinstance(address, str) or address.lower() != self.cfg.gmail_account.lower():
             raise BridgeError('gmail_account_mismatch')
 
     def label(self):
@@ -522,13 +657,27 @@ class Gmail:
         return self.call(['labels'], 'create', body={'name': self.cfg.gmail_label,
                           'labelListVisibility': 'labelShow', 'messageListVisibility': 'show'})['id']
 
+    @staticmethod
+    def _message_labels(gid, obj):
+        labels = obj.get('labelIds', [])
+        if obj.get('id') != gid or not isinstance(labels, list) or any(not isinstance(x, str) for x in labels):
+            raise GmailError('gmail_invalid_response')
+        return labels
+
     def current_labels(self, gid):
-        return self.call(['messages'], 'get', {'id': gid, 'format': 'minimal'}).get('labelIds', [])
+        obj = self.call(['messages'], 'get', {'id': gid, 'format': 'minimal'})
+        return self._message_labels(gid, obj)
 
     def raw_with_labels(self, gid):
         obj = self.call(['messages'], 'get', {'id': gid, 'format': 'raw'})
-        data = obj['raw']
-        return base64.urlsafe_b64decode(data+'='*(-len(data)%4)), obj.get('labelIds', [])
+        labels = self._message_labels(gid, obj)
+        data = obj.get('raw')
+        if not isinstance(data, str):
+            raise GmailError('gmail_invalid_response')
+        try:
+            return base64.b64decode(data+'='*(-len(data)%4), altchars=b'-_', validate=True), labels
+        except ValueError:
+            raise GmailError('gmail_invalid_response') from None
 
     def raw(self, gid):
         return self.raw_with_labels(gid)[0]
@@ -587,7 +736,7 @@ class Gmail:
                            {'internalDateSource': 'dateHeader' if dated else 'receivedTime',
                             'neverMarkSpam': False, 'processForCalendar': False, 'deleted': False},
                            {'labelIds': ['INBOX', 'UNREAD', label]}, upload=path)
-        if not result.get('id'):
+        if not isinstance(result.get('id'), str) or not result['id']:
             raise GmailError('gmail_missing_import_id')
         return result['id']
 

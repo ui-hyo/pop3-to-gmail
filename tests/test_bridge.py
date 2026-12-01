@@ -6,7 +6,6 @@ from email import policy
 from email.utils import format_datetime
 import json
 import os
-from pathlib import Path
 import tempfile
 import time
 import unittest
@@ -369,22 +368,6 @@ class BridgeTests(unittest.TestCase):
             sync(self.cfg, self.state, self.gmail, BrokenSource(), self.now+121)
         self.assertEqual(self.state.row('a')['status'], 'imported')
 
-    def test_gws_upload_uses_path_not_message_argv_and_scan_flags(self):
-        raw = mail()
-        path = self.cfg.state/'payload.eml'
-        path.write_bytes(raw)
-        from types import SimpleNamespace
-        with patch('email2gmail.core.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout=b'{"id":"abc"}')) as run:
-            Gmail(self.cfg).import_mail(path, 'CompanyLabel', True)
-        argv = run.call_args.args[0]
-        self.assertEqual(run.call_args.kwargs['cwd'], str(path.parent))
-        self.assertIn('--upload-content-type', argv)
-        self.assertIn('message/rfc822', argv)
-        params = json.loads(argv[argv.index('--params')+1])
-        self.assertFalse(params['neverMarkSpam'])
-        self.assertFalse(params['processForCalendar'])
-        self.assertNotIn(POP_PASSWORD_KEY, run.call_args.kwargs['env'])
-
     def test_invalid_message_id_first_attempt_skips_remote_search(self):
         g = Gmail(self.cfg)
         with patch.object(g, 'call') as call:
@@ -474,7 +457,7 @@ class BridgeTests(unittest.TestCase):
     def test_gmail_cycle_deadline_prevents_new_remote_call(self):
         g = Gmail(self.cfg)
         g.deadline = time.monotonic()-1
-        with patch('email2gmail.core.subprocess.run') as call:
+        with patch('email2gmail.core.google_http_open') as call:
             with self.assertRaisesRegex(GmailError, 'cycle_time_budget'):
                 g.verify_account()
         call.assert_not_called()
